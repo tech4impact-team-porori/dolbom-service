@@ -1,0 +1,31 @@
+{
+  "name": "darori",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.30.0",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "db:up": "docker compose up -d db",
+    "db:down": "docker compose down",
+    "db:migrate": "pnpm --filter api prisma:migrate",
+    "db:migrate:deploy": "pnpm --filter api prisma:migrate:deploy",
+    "db:seed": "pnpm --filter api prisma:seed",
+    "dev:api": "pnpm --filter api dev",
+    "dev:client": "pnpm --filter client start",
+    "dev": "concurrently -n api,client -c blue,green \"pnpm dev:api\" \"pnpm dev:client\"",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "10.0.5"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "@prisma/engines",
+      "esbuild",
+      "prisma"
+    ]
+  }
+}

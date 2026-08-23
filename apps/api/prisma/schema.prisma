@@ -1,0 +1,306 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  ADMIN
+  HELPER
+  REQUESTER
+}
+
+enum UserStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum HelperStatus {
+  APPLIED
+  EDUCATED
+  ACTIVE
+  INACTIVE
+}
+
+enum RecipientType {
+  CHILD
+  ELDERLY
+}
+
+enum AssignmentStatus {
+  ACTIVE
+  ENDED
+}
+
+enum RequestStatus {
+  REQUESTED
+  PROPOSED
+  CONFIRMED
+  COMPLETED
+  CANCELLED
+}
+
+enum CareType {
+  HOSPITAL_RIDE
+  COMPANIONSHIP
+  HOME_HELP
+  MEAL_SUPPORT
+  PICKUP
+  GENERAL
+  COMMUNITY
+  EMERGENCY
+  OTHER
+}
+
+enum ActivityLogStatus {
+  DRAFT
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+}
+
+enum SettlementStatus {
+  PENDING
+  APPROVED
+  PAID
+  CANCELLED
+}
+
+model User {
+  id           String     @id @default(uuid())
+  email        String     @unique
+  passwordHash String
+  name         String
+  phone        String?
+  role         UserRole
+  status       UserStatus @default(ACTIVE)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  helperProfile    HelperProfile?
+  requesterProfile RequesterProfile?
+  sessions         Session[]
+  ownedRecipients  Recipient[]       @relation("RecipientOwner")
+  requestedHelp    HelpRequest[]     @relation("RequesterRequests")
+  assignedHelp     HelpRequest[]     @relation("HelperRequests")
+  sentMessages     RequestMessage[]
+  activityLogs     ActivityLog[]     @relation("ActivityLogHelper")
+}
+
+model Session {
+  id         String    @id @default(uuid())
+  userId     String
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  lastSeenAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model HelperProfile {
+  userId                String       @id
+  helperStatus          HelperStatus @default(APPLIED)
+  residenceRegion       String?
+  hasVehicle            Boolean      @default(false)
+  educationCompletedAt  DateTime?
+  approvedAt            DateTime?
+  createdAt             DateTime     @default(now())
+  updatedAt             DateTime     @updatedAt
+
+  user           User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  serviceRegions HelperServiceRegion[]
+  assignments    CareAssignment[]
+  settlements    MonthlySettlement[]
+}
+
+model HelperServiceRegion {
+  id       String @id @default(uuid())
+  helperId String
+  region   String
+
+  helper HelperProfile @relation(fields: [helperId], references: [userId], onDelete: Cascade)
+
+  @@unique([helperId, region])
+  @@index([region])
+}
+
+model RequesterProfile {
+  userId    String   @id
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Recipient {
+  id              String        @id @default(uuid())
+  requesterUserId String?
+  name            String
+  type            RecipientType
+  region          String
+  address         String?
+  careNeeds       String?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  requesterUser User?             @relation("RecipientOwner", fields: [requesterUserId], references: [id], onDelete: SetNull)
+  assignments   CareAssignment[]
+  requests      HelpRequest[]
+  activityLogs  ActivityLog[]
+
+  @@index([requesterUserId])
+  @@index([region])
+}
+
+model CareAssignment {
+  id          String           @id @default(uuid())
+  recipientId String
+  helperId    String
+  status      AssignmentStatus @default(ACTIVE)
+  activeFrom  DateTime         @default(now())
+  activeTo    DateTime?
+  createdAt   DateTime         @default(now())
+
+  recipient Recipient     @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  helper    HelperProfile @relation(fields: [helperId], references: [userId], onDelete: Restrict)
+
+  @@index([recipientId, status])
+  @@index([helperId, status])
+}
+
+model HelpRequest {
+  id                String        @id @default(uuid())
+  requesterUserId   String
+  recipientId       String
+  helperId          String?
+  careType          CareType
+  status            RequestStatus @default(REQUESTED)
+  requestedFor      DateTime
+  exactTimeRequired Boolean       @default(false)
+  proposedFor       DateTime?
+  confirmedFor      DateTime?
+  notes             String?
+  cancelledAt       DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  requester   User                  @relation("RequesterRequests", fields: [requesterUserId], references: [id], onDelete: Restrict)
+  recipient   Recipient             @relation(fields: [recipientId], references: [id], onDelete: Restrict)
+  helper      User?                 @relation("HelperRequests", fields: [helperId], references: [id], onDelete: SetNull)
+  messages    RequestMessage[]
+  verification ActivityVerification?
+  activityLog ActivityLog?
+
+  @@index([requesterUserId, status])
+  @@index([helperId, status])
+  @@index([recipientId])
+  @@index([requestedFor])
+}
+
+model RequestMessage {
+  id           String   @id @default(uuid())
+  requestId    String
+  senderUserId String
+  body         String
+  createdAt    DateTime @default(now())
+
+  request HelpRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  sender  User        @relation(fields: [senderUserId], references: [id], onDelete: Restrict)
+
+  @@index([requestId, createdAt])
+}
+
+model ActivityVerification {
+  id                String   @id @default(uuid())
+  requestId         String   @unique
+  startedAt         DateTime?
+  startLat          Decimal? @db.Decimal(9, 6)
+  startLng          Decimal? @db.Decimal(9, 6)
+  endedAt           DateTime?
+  endLat             Decimal? @db.Decimal(9, 6)
+  endLng             Decimal? @db.Decimal(9, 6)
+  manuallyCompleted Boolean  @default(false)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  request HelpRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+}
+
+model ActivityLog {
+  id                   String            @id @default(uuid())
+  requestId            String            @unique
+  helperId             String
+  recipientId          String
+  status               ActivityLogStatus @default(DRAFT)
+  activityDate         DateTime
+  startTime            DateTime
+  endTime              DateTime
+  careType             CareType
+  locationText         String?
+  participantCount     Int?
+  content              String
+  notes                String?
+  gpsDistanceMeters    Int?
+  reviewNote           String?
+  submittedAt          DateTime?
+  reviewedAt           DateTime?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  request   HelpRequest     @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  helper    User            @relation("ActivityLogHelper", fields: [helperId], references: [id], onDelete: Restrict)
+  recipient Recipient       @relation(fields: [recipientId], references: [id], onDelete: Restrict)
+  photos    ActivityPhoto[]
+
+  @@index([helperId, status])
+  @@index([recipientId])
+  @@index([activityDate])
+}
+
+model ActivityPhoto {
+  id            String   @id @default(uuid())
+  activityLogId String
+  storageKey    String
+  contentType   String
+  byteSize      Int
+  createdAt     DateTime @default(now())
+
+  activityLog ActivityLog @relation(fields: [activityLogId], references: [id], onDelete: Cascade)
+
+  @@index([activityLogId])
+}
+
+model MonthlySettlement {
+  id            String           @id @default(uuid())
+  helperId      String
+  year          Int
+  month         Int
+  activityCount Int
+  amount        Int
+  status        SettlementStatus @default(PENDING)
+  approvedAt    DateTime?
+  paidAt        DateTime?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  helper HelperProfile @relation(fields: [helperId], references: [userId], onDelete: Restrict)
+
+  @@unique([helperId, year, month])
+  @@index([year, month, status])
+}
+
+model SystemSettings {
+  id                String   @id @default("singleton")
+  activityUnitPrice Int?
+  totalBudget       Int?
+  monthlyBudget     Int?
+  updatedAt         DateTime @updatedAt
+}

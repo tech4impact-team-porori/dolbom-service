@@ -1,0 +1,15 @@
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: darori
+      POSTGRES_PASSWORD: darori_dev
+      POSTGRES_DB: darori
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - darori_pgdata:/var/lib/postgresql/data
+
+volumes:
+  darori_pgdata:
