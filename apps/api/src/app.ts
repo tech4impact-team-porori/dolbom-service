@@ -5,6 +5,11 @@ import { ZodError } from "zod";
 
 import type { AppConfig, RuntimeConfig } from "./config.js";
 import { AppError } from "./lib/errors.js";
+import {
+  PrismaAdminRepository,
+  type AdminRepository,
+} from "./modules/admin/admin-repository.js";
+import { registerAdminRoutes } from "./modules/admin/admin-routes.js";
 import { PrismaAuthRepository, type AuthRepository } from "./modules/auth/auth-repository.js";
 import { registerAuthRoutes } from "./modules/auth/auth-routes.js";
 import { registerHealthRoutes } from "./modules/health/health-routes.js";
@@ -13,6 +18,7 @@ import { createPrismaClient } from "./plugins/prisma.js";
 interface BuildAppOptions {
   config: AppConfig | RuntimeConfig;
   authRepository?: AuthRepository;
+  adminRepository?: AdminRepository;
   logger?: boolean;
 }
 
@@ -39,16 +45,31 @@ export async function buildApp(options: BuildAppOptions) {
   });
 
   let repository = options.authRepository;
-  if (!repository) {
-    if (!("databaseUrl" in options.config)) {
-      throw new Error("databaseUrl is required when no auth repository is supplied.");
+  let adminRepository = options.adminRepository;
+
+  if (!repository || !adminRepository) {
+    if ("databaseUrl" in options.config) {
+      const prisma = createPrismaClient(options.config.databaseUrl);
+      if (!repository) {
+        repository = new PrismaAuthRepository(prisma);
+      }
+      if (!adminRepository) {
+        adminRepository = new PrismaAdminRepository(prisma);
+      }
+      app.addHook("onClose", async () => {
+        await prisma.$disconnect();
+      });
+    } else {
+      if (!repository) {
+        throw new Error("databaseUrl is required when no auth repository is supplied.");
+      }
+      if (!adminRepository) {
+        const { MemoryAdminRepository } = await import("./modules/admin/admin-repository.js");
+        adminRepository = new MemoryAdminRepository();
+      }
     }
-    const prisma = createPrismaClient(options.config.databaseUrl);
-    repository = new PrismaAuthRepository(prisma);
-    app.addHook("onClose", async () => {
-      await prisma.$disconnect();
-    });
   }
+
 
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof AppError) {
@@ -74,6 +95,8 @@ export async function buildApp(options: BuildAppOptions) {
 
   await registerHealthRoutes(app);
   await registerAuthRoutes(app, repository, options.config);
+  await registerAdminRoutes(app, adminRepository, repository);
   await app.ready();
   return app;
 }
+
