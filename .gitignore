@@ -9,3 +9,4 @@ apps/client/web-build/
 apps/client/dist/
 apps/api/generated/
 docs/
+.worktrees/
