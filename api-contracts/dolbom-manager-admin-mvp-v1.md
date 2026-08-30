@@ -1,6 +1,6 @@
 # 다로리 돌봄 매니저(관리자) MVP API 계약서
 
-**계약 버전:** 1.0.0-draft
+**계약 버전:** 1.1.0-draft
 **대상:** `dolbom-manager` 관리자 프론트엔드 및 공용 백엔드 팀
 **제품 근거:** `docs/srcdoc.pdf`의 관리자 화면 명세와 이후 확정된 MVP 결정
 **API 형식:** 공용 Fastify 백엔드를 사용하는 HTTPS JSON API
@@ -16,7 +16,7 @@
 - `GET /auth/me`
 - `POST /auth/logout`
 
-이 문서의 `/admin/*` 엔드포인트는 계약으로 확정되었지만 아직 구현되지 않았다. 백엔드가 해당 경로를 배포하기 전까지 프론트엔드는 이 문서에 맞춘 목업을 사용해야 하며, PostgreSQL에 직접 연결하거나 데이터베이스 자격 증명을 받아서는 안 된다.
+이 문서의 `/admin/*` 엔드포인트는 계약으로 확정되었지만 아직 구현되지 않았다. 백엔드가 해당 경로를 배포하기 전까지 프론트엔드는 이 문서에 맞춘 목업을 사용해야 하며, PostgreSQL에 직접 연결하거나 데이터베이스 자격 증명을 받아서는 안 된다. `daroli-admin`은 화면을 직접 다시 설계하지 않고 이 계약을 `DataSource` 어댑터에서 변환해 사용한다.
 
 `srcdoc.pdf`에 없는 관리자 요청 상태 변경은 의도적으로 포함하지 않는다. 관리자는 기존 요청을 조회·검색·감시할 수 있지만, 이미 생성된 요청의 상태를 강제로 바꾸지 않는다.
 
@@ -28,7 +28,7 @@
 http://localhost:4000
 ```
 
-배포 환경에서는 프론트엔드 환경 변수로 각 환경의 기본 URL을 제공한다. 본 문서의 경로는 기본 URL 뒤에 그대로 붙인다.
+배포 환경에서는 프론트엔드 환경 변수로 각 환경의 기본 URL을 제공한다. `daroli-admin`은 `NEXT_PUBLIC_API_URL`을 사용하며, 로컬 값은 `http://localhost:4000`이다. 본 문서의 경로는 기본 URL 뒤에 그대로 붙인다.
 
 모든 JSON 요청은 다음 헤더를 사용한다.
 
@@ -47,6 +47,12 @@ fetch(`${API_URL}/admin/requests`, {
 
 프론트엔드 JavaScript는 세션 쿠키를 읽거나 저장해서는 안 된다. 네이티브 클라이언트가 관리자를 지원할 경우에는 기존 계약과 동일하게 `Authorization: Bearer <sessionToken>`을 사용한다.
 
+관리자 웹은 화면 진입 시 `GET /auth/me`로 세션과 역할을 확인한다. `ADMIN`이 아니거나 `401`을 받으면 관리자 화면을 표시하지 않고 로그인 화면으로 이동한다. 로컬 개발 시 API의 `WEB_ORIGIN`에는 `http://localhost:3000`을 포함해야 한다.
+
+### 2.1 관리자 화면 용어 매핑
+
+`daroli-admin` 화면에서 쓰는 **매니저(manager)** 는 API의 **헬퍼(helper)** 와 같은 사람이다. 화면의 **지급(payout)** 은 API의 **출금(withdrawal)** 이다. 이 용어 차이는 프론트엔드 `DataSource` 어댑터에서만 변환하며, API 경로와 응답은 모두 `helper`, `withdrawal`을 사용한다.
+
 ## 3. 권한 및 도메인 규칙
 
 ### 3.1 관리자 권한
@@ -64,6 +70,7 @@ fetch(`${API_URL}/admin/requests`, {
 - 수동 등록 대상자의 계정 연결은 미래 확장 항목이다. 이 버전에서는 연결 여부만 응답으로 제공하며 계정을 연결하는 엔드포인트는 제공하지 않는다.
 - 대상자는 동시에 하나의 활성 매니저 배정만 가질 수 있다.
 - 대상자 삭제 UI는 실제 데이터 삭제가 아니라 **보관(archive)** 이다. 보관된 대상자는 일반 목록에서 숨기고 신규 요청·신규 배정을 막지만 과거 요청, 활동일지, 정산 이력은 보존한다.
+- 대상자는 선택적 `phone` 연락처를 가질 수 있다. `CHILD` 대상자는 선택적 정수 `age`(0~17)를 가질 수 있으며, `ELDERLY` 대상자의 `age`는 항상 `null`이다.
 
 ### 3.3 요청, 일지, 정산 흐름
 
@@ -98,6 +105,7 @@ REQUESTED -> PROPOSED -> CONFIRMED -> COMPLETED / CANCELLED
 - 정산 재산정은 아직 `PENDING`인 정산만 갱신한다.
 - 정산 승인 취소는 취소 후 매니저의 출금 가능 잔액이 음수가 되지 않을 때만 허용한다.
 - 출금은 외부 계좌 이체 후 관리자가 결과를 기록하는 운영 절차다. API는 은행 이체를 실행하지 않는다.
+- `ACTIVE` 헬퍼의 비활성화는 활성 배정 또는 종료되지 않은 요청이 남아 있으면 `409 CONFLICT`, `ACTIVE_HELPER_WORK_EXISTS`를 반환한다. 관리자가 먼저 배정을 종료하고 해당 요청이 종료 상태가 된 뒤 다시 시도해야 한다.
 
 ## 4. 공통 규약
 
@@ -155,6 +163,7 @@ REQUESTED -> PROPOSED -> CONFIRMED -> COMPLETED / CANCELLED
 
 - `RECIPIENT_ARCHIVED`
 - `ACTIVE_HELPER_ASSIGNMENT_EXISTS`
+- `ACTIVE_HELPER_WORK_EXISTS`
 - `HELPER_NOT_ELIGIBLE`
 - `INVALID_HELPER_STATUS_TRANSITION`
 - `ACTIVITY_LOG_NOT_REVIEWABLE`
@@ -216,6 +225,18 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 - `PAID`
 - `REJECTED`
 
+### 5.7 활동 유형
+
+관리자 화면의 활동일지는 아래 활동 유형을 사용한다. API는 `activityType` 필드로 반환한다.
+
+- `GENERAL`
+- `PICKUP`
+- `COMMUNITY`
+- `EMERGENCY`
+- `OTHER`
+
+이전 목업의 `URGENT` 값은 `EMERGENCY`로 교체한다. 요청의 `careType`과 활동일지의 `activityType`은 서로 다른 필드이며 자동 변환하지 않는다.
+
 ## 6. 공용 응답 객체
 
 ### 6.1 `AdminRecipientSummary`
@@ -225,7 +246,10 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
   "id": "a1b2c3d4-0000-4000-8000-000000000001",
   "name": "최할머니",
   "type": "ELDERLY",
+  "age": null,
   "region": "청도읍",
+  "address": "청도읍 고수리 100",
+  "phone": "010-2222-0001",
   "careNeeds": "말벗, 병원 동행, 반찬 배달",
   "assignedHelper": {
     "id": "a1b2c3d4-0000-4000-8000-000000000010",
@@ -240,7 +264,7 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 }
 ```
 
-`assignedHelper`는 미배정이면 `null`이다. `account`는 연결된 경우에만 `userId`를 포함할 수 있으며, 이메일·비밀번호·세션 정보는 반환하지 않는다.
+`age`, `address`, `phone`, `careNeeds`는 값이 없으면 `null`이다. `assignedHelper`는 미배정이면 `null`이다. `account`는 연결된 경우에만 `userId`를 포함할 수 있으며, 이메일·비밀번호·세션 정보는 반환하지 않는다.
 
 ### 6.2 `AdminHelperSummary`
 
@@ -248,6 +272,7 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 {
   "id": "a1b2c3d4-0000-4000-8000-000000000010",
   "name": "김도율",
+  "email": "doyul@example.com",
   "phone": "010-1234-5678",
   "status": "ACTIVE",
   "residenceRegion": "청도읍",
@@ -263,6 +288,8 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
   "approvedAt": "2026-08-02T00:00:00Z"
 }
 ```
+
+`email`은 로그인 계정이 아직 연결되지 않았거나 수집되지 않은 경우 `null`이다.
 
 ### 6.3 `AdminRequestListItem`
 
@@ -291,12 +318,15 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
   "activityDate": "2026-08-13T00:00:00Z",
   "startTime": "2026-08-13T00:30:00Z",
   "endTime": "2026-08-13T02:00:00Z",
-  "careType": "COMPANIONSHIP",
+  "activityType": "COMMUNITY",
   "locationText": "청도군 놀이터",
   "participantCount": 2,
   "content": "놀이터에서 함께 놀이 활동",
   "notes": null,
   "gpsDistanceMeters": 740,
+  "gpsStart": { "lat": 35.6474, "lng": 128.7357, "at": "2026-08-13T00:30:00Z" },
+  "gpsEnd": { "lat": 35.6478, "lng": 128.7361, "at": "2026-08-13T02:00:00Z" },
+  "isManual": false,
   "photos": [
     {
       "id": "a1b2c3d4-0000-4000-8000-000000000201",
@@ -314,7 +344,7 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 }
 ```
 
-사진 `url`은 권한이 있는 관리자를 위해 서버가 발급한 임시 URL이다. 영구 저장 URL이나 저장소 키는 반환하지 않는다.
+`gpsStart`, `gpsEnd`, `gpsDistanceMeters`는 수동 완료 일지에서는 `null`이고 이때 `isManual`은 `true`다. 사진 `url`은 권한이 있는 관리자를 위해 서버가 발급한 임시 URL이다. 영구 저장 URL이나 저장소 키는 반환하지 않는다.
 
 ### 6.5 `Settlement`
 
@@ -552,7 +582,7 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 | `search` | 이름, 지역, 매니저명 검색 |
 | `type` | `CHILD` 또는 `ELDERLY` |
 | `helperId` | 담당 매니저 ID |
-| `includeUnassigned` | `true`면 미배정 대상자 포함 필터 |
+| `unassignedOnly` | `true`면 미배정 대상자만 반환 |
 | `includeArchived` | 기본 `false`; `true`면 보관 대상자도 포함 |
 | `limit` / `cursor` | 공통 규약 |
 
@@ -569,19 +599,21 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
   "name": "최할머니",
   "type": "ELDERLY",
   "region": "청도읍",
+  "age": null,
   "address": "청도읍 고수리",
+  "phone": "010-2222-0001",
   "careNeeds": "말벗, 병원 동행, 반찬 배달"
 }
 ```
 
-`name`, `type`, `region`은 필수다. `region`은 서비스가 허용한 읍·면 값이어야 한다. 성공 `201 Created`: `AdminRecipientSummary`.
+`name`, `type`, `region`은 필수다. `region`은 서비스가 허용한 읍·면 값이어야 한다. `age`는 `CHILD`일 때만 0~17 정수로 허용하며, `phone`은 선택이다. 성공 `201 Created`: `AdminRecipientSummary`.
 
 #### `GET /admin/recipients/:recipientId`
 
 대상자의 상세 주소, 돌봄 필요사항, 계정 연결 상태 및 활성 배정 정보를 반환한다.
 
 인증: `ADMIN`
-성공 `200 OK`: `AdminRecipientSummary`에 `address`와 활성 `assignment`를 더한 객체.
+성공 `200 OK`: `AdminRecipientSummary`에 활성 `assignment`를 더한 객체.
 
 #### `PATCH /admin/recipients/:recipientId`
 
@@ -593,8 +625,10 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 {
   "name": "최할머니",
   "type": "ELDERLY",
+  "age": null,
   "region": "청도읍",
   "address": "청도읍 고수리 100",
+  "phone": "010-2222-0001",
   "careNeeds": "말벗, 병원 동행"
 }
 ```
@@ -691,7 +725,7 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 
 #### `PATCH /admin/helpers/:helperId`
 
-매니저의 이름, 연락처, 거주 지역, 활동 지역, 차량 보유 여부를 수정한다. `status` 및 교육·승인 시간은 이 경로에서 바꿀 수 없다.
+매니저의 이름, 이메일, 연락처, 거주 지역, 활동 지역, 차량 보유 여부를 수정한다. `status` 및 교육·승인 시간은 이 경로에서 바꿀 수 없다. 이메일은 `null`로 지울 수 있지만 비밀번호·초대 정보는 이 경로에서 다루지 않는다.
 
 인증: `ADMIN`
 성공 `200 OK`: 갱신된 `AdminHelperSummary`.
@@ -722,7 +756,7 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 { "reason": "당분간 활동이 어렵다고 확인되었습니다." }
 ```
 
-`reason`은 선택이며 제공 시 1~500자다. 활성 요청·배정의 처리 규칙은 구현 전에 별도 계약 개정이 필요하다. 이 버전에서 비활성화는 과거 기록을 삭제하지 않는다.
+`reason`은 선택이며 제공 시 1~500자다. 활성 배정 또는 종료되지 않은 요청이 있으면 `409 CONFLICT`, `ACTIVE_HELPER_WORK_EXISTS`를 반환한다. 이 버전에서 비활성화는 과거 기록을 삭제하지 않는다.
 
 ### 7.6 활동비 정산 및 출금
 
@@ -880,7 +914,7 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 | 대시보드: 돌봄 수요자 | `GET /admin/dashboard/recipients` |
 | 요청 현황 | `GET /admin/requests`, `GET /admin/requests/:requestId` |
 | 일지 검토 | `/admin/activity-logs` 목록·상세·승인·반려 |
-| 대상자 관리 | `/admin/recipients` 목록·등록·수정·보관·배정 |
+| 대상자 관리 | `/admin/recipients` 목록·등록·수정·보관·배정 (`phone`, 아동 `age` 포함) |
 | 매니저 관리 | `/admin/helpers` 목록·등록·수정·교육·활성화·비활성화 |
 | 활동비 관리 | `/admin/settlements`, `/admin/withdrawals` |
 | 시스템 설정 | `GET` / `PUT /admin/settings` |
@@ -890,8 +924,10 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 현재 Prisma 스키마에는 이 계약을 위해 다음 보완이 필요하다.
 
 - `Recipient`의 보관 상태와 보관 시간을 저장하는 필드
+- `Recipient`의 선택적 `phone`, 아동 전용 `age` 필드
+- `ActivityLog`의 `CareType`과 분리된 `ActivityType`(`GENERAL`, `PICKUP`, `COMMUNITY`, `EMERGENCY`, `OTHER`) 및 선택적 GPS 시작·종료 기록
 - 전화 등록 대상자와 향후 계정 연결을 안전하게 표현하는 모델 또는 필드
-- 매니저 수동 등록을 위해 계정이 아직 연결되지 않은 매니저 프로필을 표현하는 모델 또는 초대 흐름
+- 매니저 수동 등록을 위해 계정이 아직 연결되지 않은 매니저 프로필과 선택적 이메일을 표현하는 모델 또는 초대 흐름
 - 출금 요청의 금액, 상태, 반려 사유, 요청·지급 시간을 저장하는 모델
 - 관리자 수행자와 수행 시간을 기록하는 승인·반려·정산·출금 감사 정보
 
@@ -911,6 +947,7 @@ APPLIED -> EDUCATED -> ACTIVE <-> INACTIVE
 ## 11. 프론트엔드 인계 체크리스트
 
 - [ ] 환경별 API 기본 URL을 설정한다.
+- [ ] `daroli-admin`의 `NEXT_PUBLIC_API_URL`과 로컬 API의 `WEB_ORIGIN=http://localhost:8081,http://localhost:3000`을 설정한다.
 - [ ] 모든 관리자 요청에 `credentials: "include"`를 설정한다.
 - [ ] `/auth/me`의 역할이 `ADMIN`인지 확인한 뒤 관리자 화면을 표시한다.
 - [ ] 목록 화면에 페이지네이션, 빈 상태, 로딩 상태, 오류 상태를 구현한다.
