@@ -54,6 +54,14 @@ enum CareType {
   OTHER
 }
 
+enum ActivityType {
+  GENERAL
+  PICKUP
+  COMMUNITY
+  EMERGENCY
+  OTHER
+}
+
 enum ActivityLogStatus {
   DRAFT
   PENDING_REVIEW
@@ -66,6 +74,12 @@ enum SettlementStatus {
   APPROVED
   PAID
   CANCELLED
+}
+
+enum WithdrawalStatus {
+  REQUESTED
+  PAID
+  REJECTED
 }
 
 model User {
@@ -86,7 +100,6 @@ model User {
   requestedHelp    HelpRequest[]     @relation("RequesterRequests")
   assignedHelp     HelpRequest[]     @relation("HelperRequests")
   sentMessages     RequestMessage[]
-  activityLogs     ActivityLog[]     @relation("ActivityLogHelper")
 }
 
 model Session {
@@ -105,19 +118,26 @@ model Session {
 }
 
 model HelperProfile {
-  userId                String       @id
-  helperStatus          HelperStatus @default(APPLIED)
-  residenceRegion       String?
-  hasVehicle            Boolean      @default(false)
-  educationCompletedAt  DateTime?
-  approvedAt            DateTime?
-  createdAt             DateTime     @default(now())
-  updatedAt             DateTime     @updatedAt
+  id                   String       @id @default(uuid())
+  userId               String?      @unique
+  name                 String?
+  phone                String?
+  email                String?
+  helperStatus         HelperStatus @default(APPLIED)
+  residenceRegion      String?
+  hasVehicle           Boolean      @default(false)
+  educationCompletedAt DateTime?
+  approvedAt           DateTime?
+  createdAt            DateTime     @default(now())
+  updatedAt            DateTime     @updatedAt
 
-  user           User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user           User?                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   serviceRegions HelperServiceRegion[]
   assignments    CareAssignment[]
   settlements    MonthlySettlement[]
+  withdrawals    Withdrawal[]
+  activityLogs   ActivityLog[]
+  assignedRequests HelpRequest[]
 }
 
 model HelperServiceRegion {
@@ -125,7 +145,7 @@ model HelperServiceRegion {
   helperId String
   region   String
 
-  helper HelperProfile @relation(fields: [helperId], references: [userId], onDelete: Cascade)
+  helper HelperProfile @relation(fields: [helperId], references: [id], onDelete: Cascade)
 
   @@unique([helperId, region])
   @@index([region])
@@ -144,9 +164,12 @@ model Recipient {
   requesterUserId String?
   name            String
   type            RecipientType
+  age             Int?
   region          String
   address         String?
+  phone           String?
   careNeeds       String?
+  archivedAt      DateTime?
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 
@@ -157,6 +180,7 @@ model Recipient {
 
   @@index([requesterUserId])
   @@index([region])
+  @@index([archivedAt])
 }
 
 model CareAssignment {
@@ -169,7 +193,7 @@ model CareAssignment {
   createdAt   DateTime         @default(now())
 
   recipient Recipient     @relation(fields: [recipientId], references: [id], onDelete: Cascade)
-  helper    HelperProfile @relation(fields: [helperId], references: [userId], onDelete: Restrict)
+  helper    HelperProfile @relation(fields: [helperId], references: [id], onDelete: Restrict)
 
   @@index([recipientId, status])
   @@index([helperId, status])
@@ -192,12 +216,13 @@ model HelpRequest {
   createdAt         DateTime      @default(now())
   updatedAt         DateTime      @updatedAt
 
-  requester   User                  @relation("RequesterRequests", fields: [requesterUserId], references: [id], onDelete: Restrict)
-  recipient   Recipient             @relation(fields: [recipientId], references: [id], onDelete: Restrict)
-  helper      User?                 @relation("HelperRequests", fields: [helperId], references: [id], onDelete: SetNull)
-  messages    RequestMessage[]
+  requester    User                  @relation("RequesterRequests", fields: [requesterUserId], references: [id], onDelete: Restrict)
+  recipient    Recipient             @relation(fields: [recipientId], references: [id], onDelete: Restrict)
+  helper       User?                 @relation("HelperRequests", fields: [helperId], references: [id], onDelete: SetNull)
+  helperProfile HelperProfile?       @relation(fields: [helperId], references: [id], onDelete: SetNull, map: "HelpRequest_helperProfile_fkey")
+  messages     RequestMessage[]
   verification ActivityVerification?
-  activityLog ActivityLog?
+  activityLog  ActivityLog?
 
   @@index([requesterUserId, status])
   @@index([helperId, status])
@@ -244,19 +269,28 @@ model ActivityLog {
   startTime            DateTime
   endTime              DateTime
   careType             CareType
+  activityType         ActivityType      @default(GENERAL)
   locationText         String?
   participantCount     Int?
   content              String
   notes                String?
   gpsDistanceMeters    Int?
+  gpsStartLat          Decimal?          @db.Decimal(9, 6)
+  gpsStartLng          Decimal?          @db.Decimal(9, 6)
+  gpsStartAt           DateTime?
+  gpsEndLat            Decimal?          @db.Decimal(9, 6)
+  gpsEndLng            Decimal?          @db.Decimal(9, 6)
+  gpsEndAt             DateTime?
+  isManual             Boolean           @default(false)
   reviewNote           String?
   submittedAt          DateTime?
   reviewedAt           DateTime?
+  reviewedByUserId     String?
   createdAt            DateTime          @default(now())
   updatedAt            DateTime          @updatedAt
 
   request   HelpRequest     @relation(fields: [requestId], references: [id], onDelete: Restrict)
-  helper    User            @relation("ActivityLogHelper", fields: [helperId], references: [id], onDelete: Restrict)
+  helper    HelperProfile   @relation(fields: [helperId], references: [id], onDelete: Restrict)
   recipient Recipient       @relation(fields: [recipientId], references: [id], onDelete: Restrict)
   photos    ActivityPhoto[]
 
@@ -279,22 +313,42 @@ model ActivityPhoto {
 }
 
 model MonthlySettlement {
-  id            String           @id @default(uuid())
-  helperId      String
-  year          Int
-  month         Int
-  activityCount Int
-  amount        Int
-  status        SettlementStatus @default(PENDING)
-  approvedAt    DateTime?
-  paidAt        DateTime?
-  createdAt     DateTime         @default(now())
-  updatedAt     DateTime         @updatedAt
+  id               String           @id @default(uuid())
+  helperId         String
+  year             Int
+  month            Int
+  activityCount    Int
+  unitPrice        Int              @default(10000)
+  amount           Int
+  status           SettlementStatus @default(PENDING)
+  approvedAt       DateTime?
+  reviewedByUserId String?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
 
-  helper HelperProfile @relation(fields: [helperId], references: [userId], onDelete: Restrict)
+  helper HelperProfile @relation(fields: [helperId], references: [id], onDelete: Restrict)
 
   @@unique([helperId, year, month])
   @@index([year, month, status])
+}
+
+model Withdrawal {
+  id               String           @id @default(uuid())
+  helperId         String
+  amount           Int
+  status           WithdrawalStatus @default(REQUESTED)
+  rejectionReason  String?
+  requestedAt      DateTime         @default(now())
+  paidAt           DateTime?
+  rejectedAt       DateTime?
+  reviewedByUserId String?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  helper HelperProfile @relation(fields: [helperId], references: [id], onDelete: Restrict)
+
+  @@index([helperId, status])
+  @@index([requestedAt])
 }
 
 model SystemSettings {
@@ -304,3 +358,4 @@ model SystemSettings {
   monthlyBudget     Int?
   updatedAt         DateTime @updatedAt
 }
+

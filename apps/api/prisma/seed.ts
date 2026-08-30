@@ -69,9 +69,20 @@ async function main() {
 
   await prisma.helperProfile.upsert({
     where: { userId: ids.helper },
-    update: { helperStatus: "ACTIVE", residenceRegion: "청도읍", approvedAt: new Date() },
+    update: {
+      name: "김도움",
+      phone: "010-1234-5678",
+      email: "helper@example.com",
+      helperStatus: "ACTIVE",
+      residenceRegion: "청도읍",
+      approvedAt: new Date(),
+    },
     create: {
+      id: ids.helper,
       userId: ids.helper,
+      name: "김도움",
+      phone: "010-1234-5678",
+      email: "helper@example.com",
       helperStatus: "ACTIVE",
       residenceRegion: "청도읍",
       approvedAt: new Date(),
@@ -92,26 +103,48 @@ async function main() {
 
   await prisma.recipient.upsert({
     where: { id: ids.child },
-    update: { requesterUserId: ids.requester, name: "김아이", type: "CHILD", region: "청도읍" },
+    update: {
+      requesterUserId: ids.requester,
+      name: "김아이",
+      type: "CHILD",
+      age: 9,
+      phone: "010-2222-0004",
+      region: "청도읍",
+      address: "청도읍 ○○로 21",
+    },
     create: {
       id: ids.child,
       requesterUserId: ids.requester,
       name: "김아이",
       type: "CHILD",
+      age: 9,
+      phone: "010-2222-0004",
       region: "청도읍",
+      address: "청도읍 ○○로 21",
       careNeeds: "등하원 동행",
     },
   });
 
   await prisma.recipient.upsert({
     where: { id: ids.elderly },
-    update: { requesterUserId: ids.requester, name: "김어르신", type: "ELDERLY", region: "화양읍" },
+    update: {
+      requesterUserId: ids.requester,
+      name: "김어르신",
+      type: "ELDERLY",
+      age: null,
+      phone: "010-2222-0001",
+      region: "화양읍",
+      address: "화양읍 고수리 100",
+    },
     create: {
       id: ids.elderly,
       requesterUserId: ids.requester,
       name: "김어르신",
       type: "ELDERLY",
+      age: null,
+      phone: "010-2222-0001",
       region: "화양읍",
+      address: "화양읍 고수리 100",
       careNeeds: "병원 동행",
     },
   });
@@ -151,6 +184,22 @@ async function main() {
       notes: "개발용 등하원 동행 요청",
     },
   });
+
+  await prisma.systemSettings.upsert({
+    where: { id: "singleton" },
+    update: {
+      activityUnitPrice: 10000,
+      totalBudget: 20000000,
+      monthlyBudget: 3000000,
+    },
+    create: {
+      id: "singleton",
+      activityUnitPrice: 10000,
+      totalBudget: 20000000,
+      monthlyBudget: 3000000,
+    },
+  });
+
 }
 
 main()
