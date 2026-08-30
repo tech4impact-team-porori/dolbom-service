@@ -53,9 +53,14 @@ export async function buildApp(options: BuildAppOptions) {
   app.setErrorHandler((error, request, reply) => {
     if (error instanceof AppError) {
       return reply.status(error.statusCode).send({
-        error: { code: error.code, message: error.message },
+        error: {
+          code: error.code,
+          ...(error.reason ? { reason: error.reason } : {}),
+          message: error.message,
+        },
       });
     }
+
     if (error instanceof ZodError) {
       return reply.status(400).send({
         error: { code: "VALIDATION_ERROR", message: "The request is invalid." },
