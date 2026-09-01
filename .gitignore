@@ -10,3 +10,5 @@ apps/client/dist/
 apps/api/generated/
 docs/
 .worktrees/
+.DS_Store
+
