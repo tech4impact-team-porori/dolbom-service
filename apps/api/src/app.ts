@@ -38,6 +38,17 @@ export async function buildApp(options: BuildAppOptions) {
   });
 
   app.decorateRequest("auth", null);
+  app.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body: string, done) => {
+    if (!body || body.trim() === "") {
+      done(null, {});
+      return;
+    }
+    try {
+      done(null, JSON.parse(body));
+    } catch (err) {
+      done(err as Error, undefined);
+    }
+  });
   await app.register(cookie);
   await app.register(cors, {
     credentials: true,

@@ -57,6 +57,14 @@ EXCEPTION
     WHEN duplicate_object THEN null;
 END $$;
 
+ALTER TABLE "HelpRequest" DROP CONSTRAINT IF EXISTS "HelpRequest_helperId_fkey";
+DO $$ BEGIN
+    ALTER TABLE "HelpRequest" ADD CONSTRAINT "HelpRequest_helperId_fkey" FOREIGN KEY ("helperId") REFERENCES "HelperProfile"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+EXCEPTION
+    WHEN duplicate_object THEN null;
+END $$;
+
+
 
 -- AlterTable ActivityLog
 ALTER TABLE "ActivityLog" ADD COLUMN IF NOT EXISTS "activityType" "ActivityType" NOT NULL DEFAULT 'GENERAL',
