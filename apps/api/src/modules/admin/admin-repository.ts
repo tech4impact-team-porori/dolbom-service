@@ -2100,13 +2100,10 @@ export class PrismaAdminRepository implements AdminRepository {
     if (recipient.archivedAt) {
       throw new AppError(409, "CONFLICT", "Recipient is archived", "RECIPIENT_ARCHIVED");
     }
-    if (recipient.assignments.length > 0) {
-      throw new AppError(
-        409,
-        "CONFLICT",
-        "Active helper assignment already exists",
-        "ACTIVE_HELPER_ASSIGNMENT_EXISTS",
-      );
+
+    const activeAssignment = recipient.assignments[0];
+    if (activeAssignment && activeAssignment.helperId === input.helperId) {
+      return (await this.getRecipient(recipientId))!;
     }
 
     const helper = await this.prisma.helperProfile.findUnique({
@@ -2114,6 +2111,16 @@ export class PrismaAdminRepository implements AdminRepository {
     });
     if (!helper || helper.helperStatus !== "ACTIVE") {
       throw new AppError(409, "CONFLICT", "Helper is not eligible for assignment", "HELPER_NOT_ELIGIBLE");
+    }
+
+    if (activeAssignment) {
+      await this.prisma.careAssignment.update({
+        where: { id: activeAssignment.id },
+        data: {
+          status: "ENDED",
+          activeTo: new Date(),
+        },
+      });
     }
 
     await this.prisma.careAssignment.create({
