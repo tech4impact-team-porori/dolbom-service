@@ -1,17 +1,24 @@
+import { config as loadEnvironmentFile } from "dotenv";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcryptjs";
 
-function requiredEnvironment(name: "DATABASE_URL" | "SEED_DEMO_PASSWORD") {
-  const value = process.env[name];
+loadEnvironmentFile({
+  path: new URL("../../../.env", import.meta.url),
+  quiet: true,
+});
+
+function getEnvironment(name: "DATABASE_URL" | "SEED_DEMO_PASSWORD", fallback?: string) {
+  const value = process.env[name] || fallback;
   if (!value) {
     throw new Error(`${name} is required to seed the database.`);
   }
   return value;
 }
 
-const connectionString = requiredEnvironment("DATABASE_URL");
-const password = requiredEnvironment("SEED_DEMO_PASSWORD");
+const connectionString = getEnvironment("DATABASE_URL", "postgresql://darori:darori_dev@localhost:5433/darori?schema=public");
+const password = getEnvironment("SEED_DEMO_PASSWORD", "admin1234!");
+
 
 const prisma = new PrismaClient({
   adapter: new PrismaPg({ connectionString }),

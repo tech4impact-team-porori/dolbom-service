@@ -9,7 +9,8 @@ loadEnvironmentFile({
 const EnvironmentSchema = z.object({
   DATABASE_URL: z.string().min(1),
   API_PORT: z.coerce.number().int().positive().default(4000),
-  WEB_ORIGIN: z.string().default("http://localhost:8081"),
+  WEB_ORIGIN: z.string().default("http://localhost:8081,http://localhost:3000,http://127.0.0.1:3000"),
+
   SESSION_TTL_DAYS: z.coerce.number().int().positive().default(14),
   COOKIE_SECURE: z
     .enum(["true", "false"])
