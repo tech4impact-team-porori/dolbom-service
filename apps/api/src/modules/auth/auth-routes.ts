@@ -58,7 +58,7 @@ export async function registerAuthRoutes(
     if (!isNative) {
       reply.setCookie(SESSION_COOKIE, rawToken, {
         httpOnly: true,
-        sameSite: "lax",
+        sameSite: config.cookieSecure ? "none" : "lax",
         secure: config.cookieSecure,
         path: "/",
         expires: expiresAt,
@@ -80,7 +80,7 @@ export async function registerAuthRoutes(
     await repository.revokeSession(request.auth!.session.id, new Date());
     reply.clearCookie(SESSION_COOKIE, {
       httpOnly: true,
-      sameSite: "lax",
+      sameSite: config.cookieSecure ? "none" : "lax",
       secure: config.cookieSecure,
       path: "/",
     });
