@@ -60,6 +60,7 @@ export async function registerAuthRoutes(
         httpOnly: true,
         sameSite: config.cookieSecure ? "none" : "lax",
         secure: config.cookieSecure,
+        partitioned: config.cookieSecure,
         path: "/",
         expires: expiresAt,
       });
@@ -82,6 +83,7 @@ export async function registerAuthRoutes(
       httpOnly: true,
       sameSite: config.cookieSecure ? "none" : "lax",
       secure: config.cookieSecure,
+      partitioned: config.cookieSecure,
       path: "/",
     });
     return reply.status(204).send();

@@ -9,6 +9,7 @@ loadEnvironmentFile({
 const EnvironmentSchema = z.object({
   DATABASE_URL: z.string().min(1),
   API_PORT: z.coerce.number().int().positive().default(4000),
+  PORT: z.coerce.number().int().positive().optional(),
   WEB_ORIGIN: z.string().default("http://localhost:8081,http://localhost:3000,http://127.0.0.1:3000"),
 
   SESSION_TTL_DAYS: z.coerce.number().int().positive().default(14),
@@ -33,7 +34,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv = process.env): Runtim
   const parsed = EnvironmentSchema.parse(environment);
   return {
     databaseUrl: parsed.DATABASE_URL,
-    apiPort: parsed.API_PORT,
+    apiPort: parsed.PORT ?? parsed.API_PORT,
     webOrigins: parsed.WEB_ORIGIN.split(",").map((origin) => origin.trim()).filter(Boolean),
     sessionTtlDays: parsed.SESSION_TTL_DAYS,
     cookieSecure: parsed.COOKIE_SECURE,
