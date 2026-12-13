@@ -98,7 +98,10 @@ model User {
   sessions         Session[]
   ownedRecipients  Recipient[]       @relation("RecipientOwner")
   requestedHelp    HelpRequest[]     @relation("RequesterRequests")
-  assignedHelp     HelpRequest[]     @relation("HelperRequests")
+  recordedVisits   HelpRequest[]     @relation("VisitRecorder")
+  confirmedVisits  HelpRequest[]     @relation("VisitConfirmer")
+  cancelledVisits  HelpRequest[]     @relation("VisitCanceller")
+  linkedRecipients Recipient[]       @relation("LinkedBy")
   sentMessages     RequestMessage[]
 }
 
@@ -145,16 +148,18 @@ model HelperServiceRegion {
   helperId String
   region   String
 
-  helper HelperProfile @relation(fields: [helperId], references: [id], onDelete: Cascade)
+  helper HelperProfile @relation(fields: [helperId], references: [id], onDelete: Restrict)
 
   @@unique([helperId, region])
   @@index([region])
 }
 
 model RequesterProfile {
-  userId    String   @id
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  userId            String    @id
+  linkCodeHash      String?   @unique
+  linkCodeExpiresAt DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
@@ -162,6 +167,7 @@ model RequesterProfile {
 model Recipient {
   id              String        @id @default(uuid())
   requesterUserId String?
+  linkedByUserId  String?
   name            String
   type            RecipientType
   age             Int?
@@ -174,6 +180,7 @@ model Recipient {
   updatedAt       DateTime      @updatedAt
 
   requesterUser User?             @relation("RecipientOwner", fields: [requesterUserId], references: [id], onDelete: SetNull)
+  linkedBy      User?             @relation("LinkedBy", fields: [linkedByUserId], references: [id], onDelete: Restrict)
   assignments   CareAssignment[]
   requests      HelpRequest[]
   activityLogs  ActivityLog[]
@@ -201,7 +208,11 @@ model CareAssignment {
 
 model HelpRequest {
   id                String        @id @default(uuid())
-  requesterUserId   String
+  requesterUserId   String?
+  recordedByUserId  String?
+  confirmedByUserId String?
+  cancelledByUserId String?
+  intakeKey         String?
   recipientId       String
   helperId          String?
   careType          CareType
@@ -216,14 +227,17 @@ model HelpRequest {
   createdAt         DateTime      @default(now())
   updatedAt         DateTime      @updatedAt
 
-  requester    User                  @relation("RequesterRequests", fields: [requesterUserId], references: [id], onDelete: Restrict)
+  requester    User?                 @relation("RequesterRequests", fields: [requesterUserId], references: [id], onDelete: Restrict)
+  recordedBy   User?                 @relation("VisitRecorder", fields: [recordedByUserId], references: [id], onDelete: Restrict)
+  confirmedBy  User?                 @relation("VisitConfirmer", fields: [confirmedByUserId], references: [id], onDelete: Restrict)
+  cancelledBy  User?                 @relation("VisitCanceller", fields: [cancelledByUserId], references: [id], onDelete: Restrict)
   recipient    Recipient             @relation(fields: [recipientId], references: [id], onDelete: Restrict)
-  helper       User?                 @relation("HelperRequests", fields: [helperId], references: [id], onDelete: SetNull)
-  helperProfile HelperProfile?       @relation(fields: [helperId], references: [id], onDelete: SetNull, map: "HelpRequest_helperProfile_fkey")
+  helperProfile HelperProfile?       @relation(fields: [helperId], references: [id], onDelete: SetNull)
   messages     RequestMessage[]
   verification ActivityVerification?
   activityLog  ActivityLog?
 
+  @@unique([recordedByUserId, intakeKey])
   @@index([requesterUserId, status])
   @@index([helperId, status])
   @@index([recipientId])
@@ -322,6 +336,7 @@ model MonthlySettlement {
   amount           Int
   status           SettlementStatus @default(PENDING)
   approvedAt       DateTime?
+  paidAt           DateTime?
   reviewedByUserId String?
   createdAt        DateTime         @default(now())
   updatedAt        DateTime         @updatedAt
@@ -343,7 +358,7 @@ model Withdrawal {
   rejectedAt       DateTime?
   reviewedByUserId String?
   createdAt        DateTime         @default(now())
-  updatedAt        DateTime         @updatedAt
+  updatedAt        DateTime         @default(now()) @updatedAt
 
   helper HelperProfile @relation(fields: [helperId], references: [id], onDelete: Restrict)
 
@@ -358,4 +373,3 @@ model SystemSettings {
   monthlyBudget     Int?
   updatedAt         DateTime @updatedAt
 }
-

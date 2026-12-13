@@ -37,9 +37,13 @@ import {
   UpdateAdminHelperRequestSchema,
   UpdateAdminRecipientRequestSchema,
 } from "@darori/contracts";
+import type { Prisma } from "@prisma/client";
 
 import { AppError } from "../../lib/errors.js";
 import type { DaroriPrismaClient } from "../../plugins/prisma.js";
+import {
+  bookedBy, createVisit, lockRecipient, recipientFields, recorder, requireFinishedWork, requireMatchingIntake,
+} from "../requests/visits.js";
 
 export function getCurrentMonthSeoul(): string {
   const now = new Date();
@@ -57,6 +61,15 @@ export function parseYearMonth(monthStr: string): { year: number; month: number 
     throw new AppError(400, "VALIDATION_ERROR", "Invalid month format. Expected YYYY-MM.");
   }
   return { year: y, month: m };
+}
+
+// requestedAt is an instant, unlike the already normalized activityDate key.
+function withdrawalMonth(value: string) {
+  const { year, month } = parseYearMonth(value);
+  return {
+    gte: new Date(Date.UTC(year, month - 1, 1, -9)),
+    lt: new Date(Date.UTC(year, month, 1, -9)),
+  };
 }
 
 export interface AdminRepository {
@@ -78,7 +91,9 @@ export interface AdminRepository {
   restoreRecipient(id: string): Promise<AdminRecipient>;
   assignHelper(recipientId: string, input: AssignHelperRequest): Promise<AdminRecipientDetail>;
   unassignHelper(recipientId: string, input: UnassignHelperRequest): Promise<AdminRecipientDetail>;
-  createRecipientHelpRequest(recipientId: string, input: CreateAdminRecipientHelpRequest): Promise<AdminRequestListItem>;
+  createRecipientHelpRequest(
+    recipientId: string, input: CreateAdminRecipientHelpRequest, adminId: string, intakeKey: string,
+  ): Promise<AdminRequestListItem>;
 
   // Helpers
   listHelpers(query: AdminHelperQuery): Promise<AdminHelpersListResponse>;
@@ -147,6 +162,17 @@ export class MemoryAdminRepository implements AdminRepository {
     return { ...this.settings };
   }
 
+  private withdrawalTotals(helperId?: string) {
+    let paid = 0;
+    let requested = 0;
+    for (const w of this.withdrawals.values()) {
+      if (helperId && w.helperId !== helperId) continue;
+      if (w.status === "PAID") paid += w.amount;
+      if (w.status === "REQUESTED") requested += w.amount;
+    }
+    return { paid, requested };
+  }
+
   private getHelperStats(helperId: string, monthStr?: string) {
     const selectedMonth = monthStr ?? getCurrentMonthSeoul();
     let monthlyCount = 0;
@@ -167,12 +193,7 @@ export class MemoryAdminRepository implements AdminRepository {
       }
     }
 
-    let paidWithdrawalAmount = 0;
-    for (const w of this.withdrawals.values()) {
-      if (w.helperId === helperId && w.status === "PAID") {
-        paidWithdrawalAmount += w.amount;
-      }
-    }
+    const { paid: paidWithdrawalAmount, requested } = this.withdrawalTotals(helperId);
 
     let assignedRecipientCount = 0;
     for (const a of this.assignments.values()) {
@@ -181,7 +202,7 @@ export class MemoryAdminRepository implements AdminRepository {
       }
     }
 
-    const withdrawableBalance = Math.max(0, approvedSettlementAmount - paidWithdrawalAmount);
+    const withdrawableBalance = Math.max(0, approvedSettlementAmount - paidWithdrawalAmount - requested);
 
     return {
       monthlyActivityCount: monthlyCount,
@@ -223,6 +244,19 @@ export class MemoryAdminRepository implements AdminRepository {
     );
   }
 
+  private requireFinishedWork(scope: { recipientId?: string; helperId?: string; restoring?: string }) {
+    for (const request of this.requests.values()) {
+      if (scope.recipientId && request.recipientId !== scope.recipientId) continue;
+      if (scope.helperId && request.helperId !== scope.helperId) continue;
+      if (scope.restoring && (!request.helperId || request.helperId === scope.restoring)) continue;
+      if (request.status === "CANCELLED") continue;
+      if (request.status === "COMPLETED" && [...this.activityLogs.values()].some(
+        log => log.requestId === request.id && log.status === "APPROVED",
+      )) continue;
+      throw new AppError(409, "CONFLICT", "Resolve outstanding visits and reports first.", "ACTIVE_HELPER_WORK_EXISTS");
+    }
+  }
+
   private mapRecipient(raw: any): AdminRecipient {
     const assignment = this.getActiveAssignment(raw.id);
     const assignedHelper = assignment
@@ -261,19 +295,15 @@ export class MemoryAdminRepository implements AdminRepository {
       if (log.status === "PENDING_REVIEW") pendingReviewCount++;
     }
 
-    let paidWithdrawalAmount = 0;
-    for (const w of this.withdrawals.values()) {
-      if (w.status === "PAID") paidWithdrawalAmount += w.amount;
-    }
+    const { paid: paidWithdrawalAmount, requested } = this.withdrawalTotals();
 
-    let approvedUnpaidSettlementAmount = 0;
     let overallApprovedSettlementAmount = 0;
     for (const s of this.settlements.values()) {
       if (s.status === "APPROVED") {
         overallApprovedSettlementAmount += s.amount;
       }
     }
-    approvedUnpaidSettlementAmount = Math.max(0, overallApprovedSettlementAmount - paidWithdrawalAmount);
+    const approvedUnpaidSettlementAmount = Math.max(0, overallApprovedSettlementAmount - paidWithdrawalAmount - requested);
 
     let pendingSettlementAmount = 0;
     let monthlyApprovedSettlementAmount = 0;
@@ -292,16 +322,16 @@ export class MemoryAdminRepository implements AdminRepository {
     const monthlyBudget = settings.monthlyBudget ?? null;
     const unitPrice = settings.activityUnitPrice ?? null;
 
-    const overallRemaining = totalBudget !== null ? totalBudget - (paidWithdrawalAmount + approvedUnpaidSettlementAmount) : null;
-    const overallUsageRate = totalBudget && totalBudget > 0 ? (paidWithdrawalAmount + approvedUnpaidSettlementAmount) / totalBudget : null;
+    const overallRemaining = totalBudget !== null ? totalBudget - overallApprovedSettlementAmount : null;
+    const overallUsageRate = totalBudget && totalBudget > 0 ? overallApprovedSettlementAmount / totalBudget : null;
 
     const monthlyRemaining = monthlyBudget !== null ? monthlyBudget - monthlyApprovedSettlementAmount : null;
     const monthlyUsageRate = monthlyBudget && monthlyBudget > 0 ? monthlyApprovedSettlementAmount / monthlyBudget : null;
 
     const totalApprovedCount = [...this.activityLogs.values()].filter((l) => l.status === "APPROVED").length;
-    const avgPayment = totalApprovedCount > 0 && unitPrice ? unitPrice : unitPrice;
+    const avgPayment = totalApprovedCount > 0 ? Math.floor(paidWithdrawalAmount / totalApprovedCount) : 0;
     const estimatedRemainingCount =
-      overallRemaining !== null && avgPayment && avgPayment > 0 ? Math.floor(overallRemaining / avgPayment) : null;
+      overallRemaining !== null && unitPrice ? Math.max(0, Math.floor(overallRemaining / unitPrice)) : null;
 
     const estimatedMonthlyActivityCost = unitPrice !== null ? pendingReviewCount * unitPrice : null;
 
@@ -333,7 +363,7 @@ export class MemoryAdminRepository implements AdminRepository {
   async getHelpersDashboard(monthStr?: string): Promise<AdminHelpersDashboardResponse> {
     const month = monthStr ?? getCurrentMonthSeoul();
     const activeHelpers = [...this.helpers.values()].filter((h) => h.status === "ACTIVE");
-    const helperPayments = activeHelpers.map((h) => this.mapHelper(h, month));
+    const helperPayments = [...this.helpers.values()].map((h) => this.mapHelper(h, month));
 
     // Regions
     const allRegions = new Set<string>();
@@ -352,14 +382,14 @@ export class MemoryAdminRepository implements AdminRepository {
       const regionRecipients = [...this.recipients.values()].filter(
         (rec) => rec.region === region && !rec.archivedAt,
       );
-      const regionAssignedHelperCount = regionRecipients.filter(
-        (rec) => !!this.getActiveAssignment(rec.id),
-      ).length;
+      const regionAssignedHelperCount = new Set(
+        regionRecipients.map(rec => this.getActiveAssignment(rec.id)?.helperId).filter(Boolean),
+      ).size;
 
       let monthlyActivityCount = 0;
       for (const log of this.activityLogs.values()) {
         const rec = this.recipients.get(log.recipientId);
-        if (rec?.region === region && log.activityDate.startsWith(month)) {
+        if (rec?.region === region && log.status === "APPROVED" && log.activityDate.startsWith(month)) {
           monthlyActivityCount++;
         }
       }
@@ -395,7 +425,7 @@ export class MemoryAdminRepository implements AdminRepository {
     let submitted = 0;
     let approved = 0;
     for (const log of this.activityLogs.values()) {
-      if (log.activityDate.startsWith(month)) {
+      if (log.status !== "DRAFT" && log.activityDate.startsWith(month)) {
         submitted++;
         if (log.status === "APPROVED") approved++;
       }
@@ -415,7 +445,7 @@ export class MemoryAdminRepository implements AdminRepository {
       let sub = 0;
       let app = 0;
       for (const log of this.activityLogs.values()) {
-        if (log.activityDate.startsWith(mStr)) {
+        if (log.status !== "DRAFT" && log.activityDate.startsWith(mStr)) {
           sub++;
           if (log.status === "APPROVED") app++;
         }
@@ -446,7 +476,7 @@ export class MemoryAdminRepository implements AdminRepository {
       let monthlyCount = 0;
       for (const log of this.activityLogs.values()) {
         const rec = this.recipients.get(log.recipientId);
-        if (rec?.region === region && log.activityDate.startsWith(month)) {
+        if (rec?.region === region && log.status === "APPROVED" && log.activityDate.startsWith(month)) {
           monthlyCount++;
         }
       }
@@ -489,6 +519,9 @@ export class MemoryAdminRepository implements AdminRepository {
     }
     if (query.type) {
       list = list.filter((r) => r.type === query.type);
+    }
+    if (query.region) {
+      list = list.filter((r) => r.region === query.region);
     }
     if (query.search) {
       const q = query.search.toLowerCase();
@@ -611,6 +644,7 @@ export class MemoryAdminRepository implements AdminRepository {
       );
     }
 
+    this.requireFinishedWork({ recipientId: id });
     existing.archivedAt = new Date().toISOString();
     existing.updatedAt = new Date().toISOString();
     return this.mapRecipient(existing);
@@ -642,16 +676,17 @@ export class MemoryAdminRepository implements AdminRepository {
     }
 
     const activeAssignment = this.getActiveAssignment(recipientId);
-    if (activeAssignment) {
-      throw new AppError(
-        409,
-        "CONFLICT",
-        "Active helper assignment already exists",
-        "ACTIVE_HELPER_ASSIGNMENT_EXISTS",
-      );
+    if (activeAssignment?.helperId === input.helperId) return (await this.getRecipient(recipientId))!;
+    if (activeAssignment?.helperId !== input.previousHelperId) {
+      throw new AppError(409, "CONFLICT", "Assignment changed.", "ACTIVE_HELPER_ASSIGNMENT_EXISTS");
     }
 
+    this.requireFinishedWork({ recipientId, restoring: activeAssignment ? undefined : input.helperId });
     const now = new Date().toISOString();
+    if (activeAssignment) {
+      activeAssignment.status = "ENDED";
+      activeAssignment.activeTo = now;
+    }
     const assignment = {
       id: randomUUID(),
       recipientId,
@@ -662,6 +697,11 @@ export class MemoryAdminRepository implements AdminRepository {
       createdAt: now,
     };
     this.assignments.set(assignment.id, assignment);
+    for (const request of this.requests.values()) {
+      if (request.recipientId === recipientId && !request.helperId && request.status === "REQUESTED") {
+        request.helperId = input.helperId;
+      }
+    }
 
     return (await this.getRecipient(recipientId))!;
   }
@@ -672,11 +712,13 @@ export class MemoryAdminRepository implements AdminRepository {
       throw new AppError(404, "NOT_FOUND", "Recipient not found");
     }
 
+    this.requireFinishedWork({ recipientId });
     const activeAssignment = this.getActiveAssignment(recipientId);
-    if (activeAssignment) {
-      activeAssignment.status = "ENDED";
-      activeAssignment.activeTo = input.activeTo ?? new Date().toISOString();
+    if (activeAssignment?.helperId !== input.previousHelperId) {
+      throw new AppError(409, "CONFLICT", "Assignment changed.", "ACTIVE_HELPER_ASSIGNMENT_EXISTS");
     }
+    activeAssignment.status = "ENDED";
+    activeAssignment.activeTo = input.activeTo ?? new Date().toISOString();
 
     return (await this.getRecipient(recipientId))!;
   }
@@ -684,6 +726,8 @@ export class MemoryAdminRepository implements AdminRepository {
   async createRecipientHelpRequest(
     recipientId: string,
     input: CreateAdminRecipientHelpRequest,
+    adminId?: string,
+    intakeKey?: string,
   ): Promise<AdminRequestListItem> {
     const recipient = this.recipients.get(recipientId);
     if (!recipient) {
@@ -693,12 +737,17 @@ export class MemoryAdminRepository implements AdminRepository {
       throw new AppError(409, "CONFLICT", "Recipient is archived", "RECIPIENT_ARCHIVED");
     }
 
+    const prior = intakeKey && [...this.requests.values()].find(
+      r => r.recordedByUserId === adminId && r.intakeKey === intakeKey,
+    );
+    if (prior) requireMatchingIntake(prior, recipientId, { ...input, exactTimeRequired: input.exactTimeRequired ?? false });
     const activeAssignment = this.getActiveAssignment(recipientId);
     const now = new Date().toISOString();
-    const id = randomUUID();
 
-    const requestRecord = {
-      id,
+    const requestRecord = prior ?? {
+      id: randomUUID(),
+      recordedByUserId: adminId,
+      intakeKey,
       recipientId,
       helperId: activeAssignment ? activeAssignment.helperId : null,
       careType: input.careType,
@@ -714,7 +763,7 @@ export class MemoryAdminRepository implements AdminRepository {
       createdAt: now,
       updatedAt: now,
     };
-    this.requests.set(id, requestRecord);
+    if (!prior) this.requests.set(requestRecord.id, requestRecord);
 
     const helper = requestRecord.helperId ? this.helpers.get(requestRecord.helperId) : null;
 
@@ -903,14 +952,8 @@ export class MemoryAdminRepository implements AdminRepository {
     const hasActiveAssignment = [...this.assignments.values()].some(
       (a) => a.helperId === id && a.status === "ACTIVE" && !a.activeTo,
     );
-    // Check non-terminal requests
-    const hasActiveRequests = [...this.requests.values()].some(
-      (r) =>
-        r.helperId === id &&
-        ["REQUESTED", "PROPOSED", "CONFIRMED"].includes(r.status),
-    );
-
-    if (hasActiveAssignment || hasActiveRequests) {
+    this.requireFinishedWork({ helperId: id });
+    if (hasActiveAssignment) {
       throw new AppError(
         409,
         "CONFLICT",
@@ -972,6 +1015,7 @@ export class MemoryAdminRepository implements AdminRepository {
         status: r.status as any,
         careType: r.careType as any,
         requestedFor: r.requestedFor,
+        proposedFor: r.proposedFor ?? null,
         exactTimeRequired: r.exactTimeRequired,
         recipient: {
           id: rec?.id ?? r.recipientId,
@@ -1040,6 +1084,7 @@ export class MemoryAdminRepository implements AdminRepository {
       isManual: input.isManual ?? false,
       photos: input.photos ?? [],
       reviewNote: null,
+      createdAt: input.createdAt ?? new Date().toISOString(),
       submittedAt: input.submittedAt ?? new Date().toISOString(),
       reviewedAt: null,
     };
@@ -1048,7 +1093,7 @@ export class MemoryAdminRepository implements AdminRepository {
   }
 
   async listActivityLogs(query: AdminActivityLogQuery): Promise<{ items: AdminActivityLog[]; pageInfo: PageInfo }> {
-    let list = [...this.activityLogs.values()];
+    let list = [...this.activityLogs.values()].filter(l => l.status !== "DRAFT");
     if (query.month) {
       list = list.filter((l) => l.activityDate.startsWith(query.month!));
     }
@@ -1087,8 +1132,9 @@ export class MemoryAdminRepository implements AdminRepository {
         isManual: l.isManual,
         photos: l.photos ?? [],
         helper: { id: h?.id ?? l.helperId, name: h?.name ?? "알 수 없음" },
-        recipient: { id: r?.id ?? l.recipientId, name: r?.name ?? "알 수 없음" },
+        recipient: { id: r?.id ?? l.recipientId, name: r?.name ?? "알 수 없음", type: r?.type, region: r?.region },
         requestId: l.requestId,
+        createdAt: l.createdAt,
         reviewNote: l.reviewNote ?? null,
         submittedAt: l.submittedAt ?? null,
         reviewedAt: l.reviewedAt ?? null,
@@ -1100,7 +1146,7 @@ export class MemoryAdminRepository implements AdminRepository {
 
   async getActivityLog(id: string): Promise<AdminActivityLog | null> {
     const l = this.activityLogs.get(id);
-    if (!l) return null;
+    if (!l || l.status === "DRAFT") return null;
     const h = this.helpers.get(l.helperId);
     const r = this.recipients.get(l.recipientId);
     return {
@@ -1120,8 +1166,9 @@ export class MemoryAdminRepository implements AdminRepository {
       isManual: l.isManual,
       photos: l.photos ?? [],
       helper: { id: h?.id ?? l.helperId, name: h?.name ?? "알 수 없음" },
-      recipient: { id: r?.id ?? l.recipientId, name: r?.name ?? "알 수 없음" },
+      recipient: { id: r?.id ?? l.recipientId, name: r?.name ?? "알 수 없음", type: r?.type, region: r?.region },
       requestId: l.requestId,
+      createdAt: l.createdAt,
       reviewNote: l.reviewNote ?? null,
       submittedAt: l.submittedAt ?? null,
       reviewedAt: l.reviewedAt ?? null,
@@ -1331,14 +1378,8 @@ export class MemoryAdminRepository implements AdminRepository {
         totalApproved += other.amount;
       }
     }
-    let totalPaid = 0;
-    for (const w of this.withdrawals.values()) {
-      if (w.helperId === helperId && w.status === "PAID") {
-        totalPaid += w.amount;
-      }
-    }
-
-    if (totalApproved - s.amount < totalPaid) {
+    const { paid, requested } = this.withdrawalTotals(helperId);
+    if (totalApproved - s.amount < paid + requested) {
       throw new AppError(
         409,
         "CONFLICT",
@@ -1375,7 +1416,11 @@ export class MemoryAdminRepository implements AdminRepository {
   async listWithdrawals(query: WithdrawalQuery): Promise<{ items: Withdrawal[]; pageInfo: PageInfo }> {
     let list = [...this.withdrawals.values()];
     if (query.month) {
-      list = list.filter((w) => w.requestedAt.startsWith(query.month!));
+      const { gte, lt } = withdrawalMonth(query.month);
+      list = list.filter((w) => {
+        const requestedAt = new Date(w.requestedAt);
+        return requestedAt >= gte && requestedAt < lt;
+      });
     }
     if (query.status) {
       list = list.filter((w) => w.status === query.status);
@@ -1384,7 +1429,7 @@ export class MemoryAdminRepository implements AdminRepository {
       list = list.filter((w) => w.helperId === query.helperId);
     }
 
-    list.sort((a, b) => new Date(b.requestedAt).getTime() - new Date(a.requestedAt).getTime());
+    list.sort((a, b) => Date.parse(b.requestedAt) - Date.parse(a.requestedAt) || b.id.localeCompare(a.id));
 
     const limit = query.limit ?? 20;
     const startIndex = query.cursor ? list.findIndex((w) => w.id === query.cursor) + 1 : 0;
@@ -1464,11 +1509,37 @@ export class MemoryAdminRepository implements AdminRepository {
 // Prisma Repository Implementation
 // =========================================================================
 
+const reviewRelations = {
+  helper: { select: { id: true, name: true, user: { select: { name: true } } } },
+  recipient: { select: recipientFields },
+} satisfies Prisma.ActivityLogInclude;
+
+type ReviewRecord = Prisma.ActivityLogGetPayload<{ include: typeof reviewRelations }>;
+
+// Assignment and deactivation must agree on eligibility even when two staff act at once.
+async function lockHelper(tx: Prisma.TransactionClient, id: string) {
+  const [helper] = await tx.$queryRaw<{ status: AdminHelper["status"] }[]>`
+    SELECT "helperStatus"::text AS status FROM "HelperProfile" WHERE "id" = ${id} FOR UPDATE`;
+  return helper?.status;
+}
+
+async function withdrawalTotals(db: Prisma.TransactionClient, helperId?: string) {
+  const totals = await db.withdrawal.groupBy({
+    by: ["status"],
+    where: { helperId, status: { in: ["PAID", "REQUESTED"] } },
+    _sum: { amount: true },
+  });
+  return {
+    paid: totals.find(row => row.status === "PAID")?._sum.amount ?? 0,
+    requested: totals.find(row => row.status === "REQUESTED")?._sum.amount ?? 0,
+  };
+}
+
 export class PrismaAdminRepository implements AdminRepository {
   constructor(private readonly prisma: DaroriPrismaClient) {}
 
-  async getSettings(): Promise<AdminSettings> {
-    const s = await this.prisma.systemSettings.findUnique({ where: { id: "singleton" } });
+  async getSettings(db: Prisma.TransactionClient = this.prisma): Promise<AdminSettings> {
+    const s = await db.systemSettings.findUnique({ where: { id: "singleton" } });
     if (!s) {
       return {
         activityUnitPrice: null,
@@ -1517,18 +1588,14 @@ export class PrismaAdminRepository implements AdminRepository {
       where: { status: "PENDING_REVIEW" },
     });
 
-    const paidWithdrawalsAggregate = await this.prisma.withdrawal.aggregate({
-      _sum: { amount: true },
-      where: { status: "PAID" },
-    });
-    const paidWithdrawalAmount = paidWithdrawalsAggregate._sum.amount ?? 0;
+    const { paid: paidWithdrawalAmount, requested } = await withdrawalTotals(this.prisma);
 
     const approvedSettlementsAggregate = await this.prisma.monthlySettlement.aggregate({
       _sum: { amount: true },
       where: { status: "APPROVED" },
     });
     const approvedSettlementTotal = approvedSettlementsAggregate._sum.amount ?? 0;
-    const approvedUnpaidSettlementAmount = Math.max(0, approvedSettlementTotal - paidWithdrawalAmount);
+    const approvedUnpaidSettlementAmount = Math.max(0, approvedSettlementTotal - paidWithdrawalAmount - requested);
 
     const pendingSettlementsAggregate = await this.prisma.monthlySettlement.aggregate({
       _sum: { amount: true },
@@ -1552,16 +1619,16 @@ export class PrismaAdminRepository implements AdminRepository {
     const monthlyBudget = settings.monthlyBudget ?? null;
     const unitPrice = settings.activityUnitPrice ?? null;
 
-    const overallRemaining = totalBudget !== null ? totalBudget - (paidWithdrawalAmount + approvedUnpaidSettlementAmount) : null;
-    const overallUsageRate = totalBudget && totalBudget > 0 ? (paidWithdrawalAmount + approvedUnpaidSettlementAmount) / totalBudget : null;
+    const overallRemaining = totalBudget !== null ? totalBudget - approvedSettlementTotal : null;
+    const overallUsageRate = totalBudget && totalBudget > 0 ? approvedSettlementTotal / totalBudget : null;
 
     const monthlyRemaining = monthlyBudget !== null ? monthlyBudget - monthlyApprovedSettlementAmount : null;
     const monthlyUsageRate = monthlyBudget && monthlyBudget > 0 ? monthlyApprovedSettlementAmount / monthlyBudget : null;
 
     const totalApprovedCount = await this.prisma.activityLog.count({ where: { status: "APPROVED" } });
-    const avgPayment = totalApprovedCount > 0 && unitPrice ? unitPrice : unitPrice;
+    const avgPayment = totalApprovedCount > 0 ? Math.floor(paidWithdrawalAmount / totalApprovedCount) : 0;
     const estimatedRemainingCount =
-      overallRemaining !== null && avgPayment && avgPayment > 0 ? Math.floor(overallRemaining / avgPayment) : null;
+      overallRemaining !== null && unitPrice ? Math.max(0, Math.floor(overallRemaining / unitPrice)) : null;
 
     const estimatedMonthlyActivityCost = unitPrice !== null ? pendingReviewCount * unitPrice : null;
 
@@ -1592,17 +1659,9 @@ export class PrismaAdminRepository implements AdminRepository {
 
   async getHelpersDashboard(monthStr?: string): Promise<AdminHelpersDashboardResponse> {
     const month = monthStr ?? getCurrentMonthSeoul();
-    const activeHelpers = await this.prisma.helperProfile.findMany({
-      where: { helperStatus: "ACTIVE" },
-      include: {
-        user: true,
-        serviceRegions: true,
-      },
-    });
-
-    const helperPayments = await Promise.all(
-      activeHelpers.map(async (h) => (await this.getHelper(h.id, month))!),
-    );
+    const helpers = await this.prisma.helperProfile.findMany({ include: { serviceRegions: true } });
+    const activeHelpers = helpers.filter(h => h.helperStatus === "ACTIVE");
+    const helperPayments = await Promise.all(helpers.map(async h => (await this.getHelper(h.id, month))!));
 
     const recipients = await this.prisma.recipient.findMany({
       where: { archivedAt: null },
@@ -1632,11 +1691,12 @@ export class PrismaAdminRepository implements AdminRepository {
           (h) => h.residenceRegion === region || h.serviceRegions.some((r) => r.region === region),
         );
         const regionRecipients = recipients.filter((rec) => rec.region === region);
-        const assignedCount = regionRecipients.filter((rec) => rec.assignments.length > 0).length;
+        const assignedCount = new Set(regionRecipients.flatMap(rec => rec.assignments.map(a => a.helperId))).size;
 
         const monthlyActivityCount = await this.prisma.activityLog.count({
           where: {
             recipient: { region },
+            status: "APPROVED",
             activityDate: { gte: startDate, lt: endDate },
           },
         });
@@ -1675,7 +1735,7 @@ export class PrismaAdminRepository implements AdminRepository {
     const child = await this.prisma.recipient.count({ where: { type: "CHILD", archivedAt: null } });
 
     const submitted = await this.prisma.activityLog.count({
-      where: { activityDate: { gte: startDate, lt: endDate } },
+      where: { activityDate: { gte: startDate, lt: endDate }, status: { not: "DRAFT" } },
     });
     const approved = await this.prisma.activityLog.count({
       where: { activityDate: { gte: startDate, lt: endDate }, status: "APPROVED" },
@@ -1694,7 +1754,7 @@ export class PrismaAdminRepository implements AdminRepository {
       const mEnd = new Date(Date.UTC(targetYear, targetMonth, 1));
 
       const sub = await this.prisma.activityLog.count({
-        where: { activityDate: { gte: mStart, lt: mEnd } },
+        where: { activityDate: { gte: mStart, lt: mEnd }, status: { not: "DRAFT" } },
       });
       const app = await this.prisma.activityLog.count({
         where: { activityDate: { gte: mStart, lt: mEnd }, status: "APPROVED" },
@@ -1732,6 +1792,7 @@ export class PrismaAdminRepository implements AdminRepository {
         const monthlyCount = await this.prisma.activityLog.count({
           where: {
             recipient: { region },
+            status: "APPROVED",
             activityDate: { gte: startDate, lt: endDate },
           },
         });
@@ -1761,21 +1822,20 @@ export class PrismaAdminRepository implements AdminRepository {
 
   // Recipients
   async listRecipients(query: AdminRecipientQuery): Promise<{ items: AdminRecipient[]; pageInfo: PageInfo }> {
-    const where: any = {};
+    const where: Prisma.RecipientWhereInput = {};
     if (!query.includeArchived) {
       where.archivedAt = null;
+    }
+    if (query.region) {
+      where.region = query.region;
     }
     if (query.type) {
       where.type = query.type;
     }
-    if (query.unassignedOnly) {
+    if (query.unassignedOnly || query.helperId) {
       where.assignments = {
-        none: { status: "ACTIVE", activeTo: null },
-      };
-    }
-    if (query.helperId) {
-      where.assignments = {
-        some: { helperId: query.helperId, status: "ACTIVE", activeTo: null },
+        ...(query.unassignedOnly && { none: { status: "ACTIVE", activeTo: null } }),
+        ...(query.helperId && { some: { helperId: query.helperId, status: "ACTIVE", activeTo: null } }),
       };
     }
     if (query.search) {
@@ -1804,7 +1864,7 @@ export class PrismaAdminRepository implements AdminRepository {
       where,
       take: limit + 1,
       ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       include: {
         assignments: {
           where: { status: "ACTIVE", activeTo: null },
@@ -1995,29 +2055,17 @@ export class PrismaAdminRepository implements AdminRepository {
   }
 
   async archiveRecipient(id: string): Promise<AdminRecipient> {
-    const existing = await this.prisma.recipient.findUnique({
-      where: { id },
-      include: {
-        assignments: {
-          where: { status: "ACTIVE", activeTo: null },
-        },
-      },
-    });
-    if (!existing) {
-      throw new AppError(404, "NOT_FOUND", "Recipient not found");
-    }
-    if (existing.assignments.length > 0) {
-      throw new AppError(
-        409,
-        "CONFLICT",
-        "Cannot archive recipient with active helper assignment",
-        "ACTIVE_HELPER_ASSIGNMENT_EXISTS",
-      );
-    }
-
-    const updated = await this.prisma.recipient.update({
-      where: { id },
-      data: { archivedAt: new Date() },
+    const updated = await this.prisma.$transaction(async tx => {
+      await lockRecipient(tx, id);
+      const existing = await tx.recipient.findUnique({
+        where: { id }, include: { assignments: { where: { status: "ACTIVE", activeTo: null } } },
+      });
+      if (!existing) throw new AppError(404, "NOT_FOUND", "Recipient not found");
+      if (existing.assignments.length) {
+        throw new AppError(409, "CONFLICT", "Cannot archive recipient with active helper assignment", "ACTIVE_HELPER_ASSIGNMENT_EXISTS");
+      }
+      await requireFinishedWork(tx, { recipientId: id });
+      return tx.recipient.update({ where: { id }, data: { archivedAt: new Date() } });
     });
 
     return {
@@ -2086,69 +2134,54 @@ export class PrismaAdminRepository implements AdminRepository {
   }
 
   async assignHelper(recipientId: string, input: AssignHelperRequest): Promise<AdminRecipientDetail> {
-    const recipient = await this.prisma.recipient.findUnique({
-      where: { id: recipientId },
-      include: {
-        assignments: {
-          where: { status: "ACTIVE", activeTo: null },
-        },
-      },
-    });
-    if (!recipient) {
-      throw new AppError(404, "NOT_FOUND", "Recipient not found");
-    }
-    if (recipient.archivedAt) {
-      throw new AppError(409, "CONFLICT", "Recipient is archived", "RECIPIENT_ARCHIVED");
-    }
-
-    const activeAssignment = recipient.assignments[0];
-    if (activeAssignment && activeAssignment.helperId === input.helperId) {
-      return (await this.getRecipient(recipientId))!;
-    }
-
-    const helper = await this.prisma.helperProfile.findUnique({
-      where: { id: input.helperId },
-    });
-    if (!helper || helper.helperStatus !== "ACTIVE") {
-      throw new AppError(409, "CONFLICT", "Helper is not eligible for assignment", "HELPER_NOT_ELIGIBLE");
-    }
-
-    if (activeAssignment) {
-      await this.prisma.careAssignment.update({
-        where: { id: activeAssignment.id },
-        data: {
-          status: "ENDED",
-          activeTo: new Date(),
-        },
+    await this.prisma.$transaction(async tx => {
+      await lockRecipient(tx, recipientId);
+      const recipient = await tx.recipient.findUnique({
+        where: { id: recipientId },
+        include: { assignments: { where: { status: "ACTIVE", activeTo: null } } },
       });
-    }
-
-    await this.prisma.careAssignment.create({
-      data: {
-        recipientId,
-        helperId: input.helperId,
-        status: "ACTIVE",
-        activeFrom: input.activeFrom ? new Date(input.activeFrom) : new Date(),
-      },
+      if (!recipient) throw new AppError(404, "NOT_FOUND", "Recipient not found");
+      if (recipient.archivedAt) throw new AppError(409, "CONFLICT", "Recipient is archived", "RECIPIENT_ARCHIVED");
+      const assigned = recipient.assignments[0];
+      if (assigned?.helperId === input.helperId) return;
+      if (assigned?.helperId !== input.previousHelperId) {
+        throw new AppError(409, "CONFLICT", "Assignment changed.", "ACTIVE_HELPER_ASSIGNMENT_EXISTS");
+      }
+      if (await lockHelper(tx, input.helperId) !== "ACTIVE") {
+        throw new AppError(409, "CONFLICT", "Helper is not eligible for assignment", "HELPER_NOT_ELIGIBLE");
+      }
+      if (assigned) {
+        await requireFinishedWork(tx, { recipientId });
+        await tx.careAssignment.update({
+          where: { id: assigned.id }, data: { status: "ENDED", activeTo: new Date() },
+        });
+      } else {
+        // Allow first assignment of unassigned calls or restoration of a missing legacy assignment.
+        await requireFinishedWork(tx, { recipientId, helperId: { not: input.helperId } });
+      }
+      await tx.careAssignment.create({
+        data: { recipientId, helperId: input.helperId, activeFrom: input.activeFrom },
+      });
+      await tx.helpRequest.updateMany({
+        where: { recipientId, helperId: null, status: "REQUESTED", messages: { none: {} } },
+        data: { helperId: input.helperId },
+      });
     });
 
     return (await this.getRecipient(recipientId))!;
   }
 
   async unassignHelper(recipientId: string, input: UnassignHelperRequest): Promise<AdminRecipientDetail> {
-    const recipient = await this.prisma.recipient.findUnique({
-      where: { id: recipientId },
-    });
-    if (!recipient) {
-      throw new AppError(404, "NOT_FOUND", "Recipient not found");
-    }
-
-    await this.prisma.careAssignment.updateMany({
-      where: { recipientId, status: "ACTIVE", activeTo: null },
-      data: {
-        status: "ENDED",
-        activeTo: input.activeTo ? new Date(input.activeTo) : new Date(),
-      },
+    await this.prisma.$transaction(async tx => {
+      await lockRecipient(tx, recipientId);
+      const recipient = await tx.recipient.findUnique({ where: { id: recipientId } });
+      if (!recipient) throw new AppError(404, "NOT_FOUND", "Recipient not found");
+      await requireFinishedWork(tx, { recipientId });
+      const { count } = await tx.careAssignment.updateMany({
+        where: { recipientId, helperId: input.previousHelperId, status: "ACTIVE", activeTo: null },
+        data: { status: "ENDED", activeTo: input.activeTo ?? new Date() },
+      });
+      if (!count) throw new AppError(409, "CONFLICT", "Assignment changed.", "ACTIVE_HELPER_ASSIGNMENT_EXISTS");
     });
 
     return (await this.getRecipient(recipientId))!;
@@ -2157,46 +2190,13 @@ export class PrismaAdminRepository implements AdminRepository {
   async createRecipientHelpRequest(
     recipientId: string,
     input: CreateAdminRecipientHelpRequest,
+    adminId: string,
+    intakeKey: string,
   ): Promise<AdminRequestListItem> {
-    const recipient = await this.prisma.recipient.findUnique({
-      where: { id: recipientId },
-      include: {
-        assignments: {
-          where: { status: "ACTIVE", activeTo: null },
-          include: { helper: { include: { user: true } } },
-        },
-      },
-    });
-    if (!recipient) {
-      throw new AppError(404, "NOT_FOUND", "Recipient not found");
-    }
-    if (recipient.archivedAt) {
-      throw new AppError(409, "CONFLICT", "Recipient is archived", "RECIPIENT_ARCHIVED");
-    }
-
-    const activeAssignment = recipient.assignments[0];
-    const helperId = activeAssignment?.helperId ?? null;
-
-    // We also need a requesterUserId for HelpRequest foreign key
-    const requesterUserId = recipient.requesterUserId ?? (await this.prisma.user.findFirst({ where: { role: "ADMIN" } }))!.id;
-
-    const request = await this.prisma.helpRequest.create({
-      data: {
-        recipientId,
-        requesterUserId,
-        helperId,
-        careType: input.careType,
-        status: "REQUESTED",
-        requestedFor: new Date(input.requestedFor),
-        exactTimeRequired: input.exactTimeRequired ?? false,
-        notes: input.notes ?? null,
-      },
-      include: {
-        recipient: true,
-        helperProfile: { include: { user: true } },
-      },
-    });
-
+    const request = await createVisit(this.prisma, { id: adminId, role: "ADMIN" }, {
+      ...input, recipientId, exactTimeRequired: input.exactTimeRequired ?? false,
+    }, intakeKey);
+    const { recipient } = request;
     const h = request.helperProfile;
 
     return {
@@ -2218,15 +2218,15 @@ export class PrismaAdminRepository implements AdminRepository {
 
   // Helpers
   async listHelpers(query: AdminHelperQuery): Promise<AdminHelpersListResponse> {
-    const where: any = {};
+    const where: Prisma.HelperProfileWhereInput = {};
     if (query.status) {
       where.helperStatus = query.status;
     }
     if (query.region) {
-      where.OR = [
+      where.AND = { OR: [
         { residenceRegion: query.region },
         { serviceRegions: { some: { region: query.region } } },
-      ];
+      ] };
     }
     if (query.search) {
       where.OR = [
@@ -2244,7 +2244,7 @@ export class PrismaAdminRepository implements AdminRepository {
       where,
       take: limit + 1,
       ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     });
 
     const hasMore = items.length > limit;
@@ -2307,13 +2307,8 @@ export class PrismaAdminRepository implements AdminRepository {
     });
     const approvedSettlementAmount = approvedSettlements._sum.amount ?? 0;
 
-    const paidWithdrawals = await this.prisma.withdrawal.aggregate({
-      _sum: { amount: true },
-      where: { helperId: id, status: "PAID" },
-    });
-    const paidWithdrawalAmount = paidWithdrawals._sum.amount ?? 0;
-
-    const withdrawableBalance = Math.max(0, approvedSettlementAmount - paidWithdrawalAmount);
+    const { paid: paidWithdrawalAmount, requested } = await withdrawalTotals(this.prisma, id);
+    const withdrawableBalance = Math.max(0, approvedSettlementAmount - paidWithdrawalAmount - requested);
 
     return {
       id: h.id,
@@ -2441,38 +2436,20 @@ export class PrismaAdminRepository implements AdminRepository {
   }
 
   async deactivateHelper(id: string, _reason?: string): Promise<AdminHelper> {
-    const existing = await this.prisma.helperProfile.findUnique({ where: { id } });
-    if (!existing) {
-      throw new AppError(404, "NOT_FOUND", "Helper not found");
-    }
-    if (existing.helperStatus !== "ACTIVE") {
-      throw new AppError(
-        409,
-        "CONFLICT",
-        "Invalid helper status transition",
-        "INVALID_HELPER_STATUS_TRANSITION",
-      );
-    }
-
-    const activeAssignments = await this.prisma.careAssignment.count({
-      where: { helperId: id, status: "ACTIVE", activeTo: null },
-    });
-    const activeRequests = await this.prisma.helpRequest.count({
-      where: { helperId: id, status: { in: ["REQUESTED", "PROPOSED", "CONFIRMED"] } },
-    });
-
-    if (activeAssignments > 0 || activeRequests > 0) {
-      throw new AppError(
-        409,
-        "CONFLICT",
-        "Cannot deactivate helper with active assignments or requests",
-        "ACTIVE_HELPER_WORK_EXISTS",
-      );
-    }
-
-    await this.prisma.helperProfile.update({
-      where: { id },
-      data: { helperStatus: "INACTIVE" },
+    await this.prisma.$transaction(async tx => {
+      const status = await lockHelper(tx, id);
+      if (!status) throw new AppError(404, "NOT_FOUND", "Helper not found");
+      if (status !== "ACTIVE") {
+        throw new AppError(409, "CONFLICT", "Invalid helper status transition", "INVALID_HELPER_STATUS_TRANSITION");
+      }
+      const assignment = await tx.careAssignment.findFirst({
+        where: { helperId: id, status: "ACTIVE", activeTo: null }, select: { id: true },
+      });
+      if (assignment) {
+        throw new AppError(409, "CONFLICT", "Helper has an active assignment", "ACTIVE_HELPER_WORK_EXISTS");
+      }
+      await requireFinishedWork(tx, { helperId: id });
+      await tx.helperProfile.update({ where: { id }, data: { helperStatus: "INACTIVE" } });
     });
 
     return (await this.getHelper(id))!;
@@ -2513,8 +2490,9 @@ export class PrismaAdminRepository implements AdminRepository {
       where,
       take: limit + 1,
       ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
-      orderBy: { requestedFor: "desc" },
+      orderBy: [{ requestedFor: "desc" }, { id: "desc" }],
       include: {
+        recordedBy: recorder,
         recipient: true,
         helperProfile: { include: { user: true } },
       },
@@ -2532,6 +2510,7 @@ export class PrismaAdminRepository implements AdminRepository {
           status: r.status,
           careType: r.careType,
           requestedFor: r.requestedFor.toISOString(),
+          proposedFor: r.proposedFor?.toISOString() ?? null,
           exactTimeRequired: r.exactTimeRequired,
           recipient: {
             id: r.recipient.id,
@@ -2539,7 +2518,7 @@ export class PrismaAdminRepository implements AdminRepository {
             region: r.recipient.region,
           },
           helper: h ? { id: h.id, name: h.name ?? h.user?.name ?? "알 수 없음" } : null,
-          createdBy: "ADMIN",
+          createdBy: bookedBy(r),
           createdAt: r.createdAt.toISOString(),
         };
       }),
@@ -2551,6 +2530,7 @@ export class PrismaAdminRepository implements AdminRepository {
     const r = await this.prisma.helpRequest.findUnique({
       where: { id },
       include: {
+        recordedBy: recorder,
         recipient: true,
         helperProfile: { include: { user: true } },
       },
@@ -2570,7 +2550,7 @@ export class PrismaAdminRepository implements AdminRepository {
         region: r.recipient.region,
       },
       helper: h ? { id: h.id, name: h.name ?? h.user?.name ?? "알 수 없음" } : null,
-      createdBy: "ADMIN",
+      createdBy: bookedBy(r),
       createdAt: r.createdAt.toISOString(),
       notes: r.notes ?? null,
       proposedFor: r.proposedFor ? r.proposedFor.toISOString() : null,
@@ -2583,7 +2563,7 @@ export class PrismaAdminRepository implements AdminRepository {
 
   // Activity Logs
   async listActivityLogs(query: AdminActivityLogQuery): Promise<{ items: AdminActivityLog[]; pageInfo: PageInfo }> {
-    const where: any = {};
+    const where: Prisma.ActivityLogWhereInput = { NOT: { status: "DRAFT" } };
     if (query.month) {
       const { year, month: mNum } = parseYearMonth(query.month);
       where.activityDate = {
@@ -2603,12 +2583,8 @@ export class PrismaAdminRepository implements AdminRepository {
       where,
       take: limit + 1,
       ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
-      orderBy: { activityDate: "desc" },
-      include: {
-        helper: { include: { user: true } },
-        recipient: true,
-        photos: true,
-      },
+      orderBy: [{ activityDate: "desc" }, { id: "desc" }],
+      include: reviewRelations,
     });
 
     const hasMore = items.length > limit;
@@ -2616,66 +2592,24 @@ export class PrismaAdminRepository implements AdminRepository {
     const nextCursor = hasMore && paged.length > 0 ? paged[paged.length - 1]!.id : null;
 
     return {
-      items: paged.map((l) => ({
-        id: l.id,
-        status: l.status,
-        activityDate: l.activityDate.toISOString(),
-        startTime: l.startTime.toISOString(),
-        endTime: l.endTime.toISOString(),
-        activityType: l.activityType,
-        locationText: l.locationText ?? null,
-        participantCount: l.participantCount ?? null,
-        content: l.content,
-        notes: l.notes ?? null,
-        gpsDistanceMeters: l.gpsDistanceMeters ?? null,
-        gpsStart:
-          l.gpsStartLat && l.gpsStartLng && l.gpsStartAt
-            ? {
-                lat: Number(l.gpsStartLat),
-                lng: Number(l.gpsStartLng),
-                at: l.gpsStartAt.toISOString(),
-              }
-            : null,
-        gpsEnd:
-          l.gpsEndLat && l.gpsEndLng && l.gpsEndAt
-            ? {
-                lat: Number(l.gpsEndLat),
-                lng: Number(l.gpsEndLng),
-                at: l.gpsEndAt.toISOString(),
-              }
-            : null,
-        isManual: l.isManual,
-        photos: l.photos.map((p) => ({
-          id: p.id,
-          url: `https://storage.example.invalid/${p.storageKey}`,
-          contentType: p.contentType,
-          byteSize: p.byteSize,
-        })),
-        helper: { id: l.helper.id, name: l.helper.name ?? l.helper.user?.name ?? "알 수 없음" },
-        recipient: { id: l.recipient.id, name: l.recipient.name },
-        requestId: l.requestId,
-        reviewNote: l.reviewNote ?? null,
-        submittedAt: l.submittedAt ? l.submittedAt.toISOString() : null,
-        reviewedAt: l.reviewedAt ? l.reviewedAt.toISOString() : null,
-      })),
+      items: paged.map(l => this.mapActivityLog(l)),
       pageInfo: { nextCursor, hasMore },
     };
   }
 
   async getActivityLog(id: string): Promise<AdminActivityLog | null> {
     const l = await this.prisma.activityLog.findUnique({
-      where: { id },
-      include: {
-        helper: { include: { user: true } },
-        recipient: true,
-        photos: true,
-      },
+      where: { id, status: { not: "DRAFT" } },
+      include: reviewRelations,
     });
-    if (!l) return null;
+    return l ? this.mapActivityLog(l) : null;
+  }
 
+  private mapActivityLog(l: ReviewRecord): AdminActivityLog {
     return {
       id: l.id,
       status: l.status,
+      createdAt: l.createdAt.toISOString(),
       activityDate: l.activityDate.toISOString(),
       startTime: l.startTime.toISOString(),
       endTime: l.endTime.toISOString(),
@@ -2702,14 +2636,10 @@ export class PrismaAdminRepository implements AdminRepository {
             }
           : null,
       isManual: l.isManual,
-      photos: l.photos.map((p) => ({
-        id: p.id,
-        url: `https://storage.example.invalid/${p.storageKey}`,
-        contentType: p.contentType,
-        byteSize: p.byteSize,
-      })),
+      // The manual pilot has no URL signer. Do not expose legacy storage keys.
+      photos: [],
       helper: { id: l.helper.id, name: l.helper.name ?? l.helper.user?.name ?? "알 수 없음" },
-      recipient: { id: l.recipient.id, name: l.recipient.name },
+      recipient: l.recipient,
       requestId: l.requestId,
       reviewNote: l.reviewNote ?? null,
       submittedAt: l.submittedAt ? l.submittedAt.toISOString() : null,
@@ -2718,59 +2648,30 @@ export class PrismaAdminRepository implements AdminRepository {
   }
 
   async approveActivityLog(id: string, adminUserId?: string): Promise<AdminActivityLog> {
-    const log = await this.prisma.activityLog.findUnique({ where: { id } });
-    if (!log) {
-      throw new AppError(404, "NOT_FOUND", "Activity log not found");
-    }
-    if (log.status !== "PENDING_REVIEW") {
-      throw new AppError(
-        409,
-        "CONFLICT",
-        "Activity log is not reviewable",
-        "ACTIVITY_LOG_NOT_REVIEWABLE",
-      );
-    }
-
-    await this.prisma.activityLog.update({
-      where: { id },
-      data: {
-        status: "APPROVED",
-        reviewedAt: new Date(),
-        reviewedByUserId: adminUserId ?? null,
-      },
-    });
-
-    return (await this.getActivityLog(id))!;
+    return this.reviewActivityLog(id, adminUserId, null);
   }
 
   async rejectActivityLog(id: string, reason: string, adminUserId?: string): Promise<AdminActivityLog> {
-    const log = await this.prisma.activityLog.findUnique({ where: { id } });
-    if (!log) {
-      throw new AppError(404, "NOT_FOUND", "Activity log not found");
-    }
-    if (log.status !== "PENDING_REVIEW") {
-      throw new AppError(
-        409,
-        "CONFLICT",
-        "Activity log is not reviewable",
-        "ACTIVITY_LOG_NOT_REVIEWABLE",
-      );
-    }
     if (!reason || reason.trim().length === 0) {
       throw new AppError(400, "VALIDATION_ERROR", "Rejection reason is required");
     }
+    return this.reviewActivityLog(id, adminUserId, reason.trim());
+  }
 
-    await this.prisma.activityLog.update({
-      where: { id },
-      data: {
-        status: "REJECTED",
-        reviewNote: reason,
-        reviewedAt: new Date(),
-        reviewedByUserId: adminUserId ?? null,
-      },
+  private async reviewActivityLog(id: string, adminId: string | undefined, reason: string | null) {
+    return this.prisma.$transaction(async tx => {
+      const { count } = await tx.activityLog.updateMany({
+        where: { id, status: "PENDING_REVIEW" },
+        data: {
+          status: reason === null ? "APPROVED" : "REJECTED", reviewNote: reason,
+          reviewedAt: new Date(), reviewedByUserId: adminId ?? null,
+        },
+      });
+      const log = await tx.activityLog.findUnique({ where: { id }, include: reviewRelations });
+      if (!log) throw new AppError(404, "NOT_FOUND", "Activity log not found");
+      if (!count) throw new AppError(409, "CONFLICT", "Activity log is not reviewable", "ACTIVITY_LOG_NOT_REVIEWABLE");
+      return this.mapActivityLog(log);
     });
-
-    return (await this.getActivityLog(id))!;
   }
 
   // Settlements
@@ -2789,7 +2690,7 @@ export class PrismaAdminRepository implements AdminRepository {
       where,
       take: limit + 1,
       ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
-      orderBy: { createdAt: "desc" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       include: { helper: { include: { user: true } } },
     });
 
@@ -2823,8 +2724,8 @@ export class PrismaAdminRepository implements AdminRepository {
     };
   }
 
-  async getSettlement(id: string): Promise<Settlement | null> {
-    const s = await this.prisma.monthlySettlement.findUnique({
+  async getSettlement(id: string, db: Prisma.TransactionClient = this.prisma): Promise<Settlement | null> {
+    const s = await db.monthlySettlement.findUnique({
       where: { id },
       include: { helper: { include: { user: true } } },
     });
@@ -2845,147 +2746,96 @@ export class PrismaAdminRepository implements AdminRepository {
   }
 
   async calculateSettlements(monthStr: string): Promise<CalculateSettlementsResponse> {
-    const { year, month: mNum } = parseYearMonth(monthStr);
-    const settings = await this.getSettings();
-    if (!settings.activityUnitPrice) {
-      throw new AppError(409, "CONFLICT", "Activity unit price not configured", "BUDGET_NOT_CONFIGURED");
-    }
-
-    const unitPrice = settings.activityUnitPrice;
-    const startDate = new Date(Date.UTC(year, mNum - 1, 1));
-    const endDate = new Date(Date.UTC(year, mNum, 1));
-
-    const approvedLogs = await this.prisma.activityLog.findMany({
-      where: {
-        activityDate: { gte: startDate, lt: endDate },
-        status: "APPROVED",
-      },
-    });
-
-    const helperCounts = new Map<string, number>();
-    for (const log of approvedLogs) {
-      helperCounts.set(log.helperId, (helperCounts.get(log.helperId) ?? 0) + 1);
-    }
-
-    let createdCount = 0;
-    let updatedPendingCount = 0;
-    let skippedApprovedCount = 0;
-    const resultSettlements: Settlement[] = [];
-
-    for (const [helperId, count] of helperCounts.entries()) {
-      const existing = await this.prisma.monthlySettlement.findUnique({
-        where: { helperId_year_month: { helperId, year, month: mNum } },
-      });
-
-      if (!existing) {
-        const created = await this.prisma.monthlySettlement.create({
-          data: {
-            helperId,
-            year,
-            month: mNum,
-            activityCount: count,
-            unitPrice,
-            amount: count * unitPrice,
-            status: "PENDING",
-          },
-        });
-        createdCount++;
-        resultSettlements.push((await this.getSettlement(created.id))!);
-      } else if (existing.status === "PENDING") {
-        const updated = await this.prisma.monthlySettlement.update({
-          where: { id: existing.id },
-          data: {
-            activityCount: count,
-            unitPrice,
-            amount: count * unitPrice,
-          },
-        });
-        updatedPendingCount++;
-        resultSettlements.push((await this.getSettlement(updated.id))!);
-      } else {
-        skippedApprovedCount++;
-        resultSettlements.push((await this.getSettlement(existing.id))!);
+    const { year, month } = parseYearMonth(monthStr);
+    return this.prisma.$transaction(async tx => {
+      // There are no rows to lock on the first run. Serialize this month before reading the rate and counts.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${year * 100 + month})`;
+      const { activityUnitPrice: unitPrice } = await this.getSettings(tx);
+      if (!unitPrice) {
+        throw new AppError(409, "CONFLICT", "Activity unit price not configured", "BUDGET_NOT_CONFIGURED");
       }
-    }
+      const counts = await tx.activityLog.groupBy({
+        by: ["helperId"],
+        where: {
+          activityDate: { gte: new Date(Date.UTC(year, month - 1, 1)), lt: new Date(Date.UTC(year, month, 1)) },
+          status: "APPROVED",
+        },
+        _count: { _all: true },
+      });
+      const existing = await tx.monthlySettlement.findMany({
+        where: { year, month }, select: { helperId: true, id: true },
+      });
+      const ids = new Map(existing.map(row => [row.helperId, row.id]));
+      const settlements: Settlement[] = [];
+      let createdCount = 0;
+      let updatedPendingCount = 0;
 
-    return {
-      month: monthStr,
-      createdCount,
-      updatedPendingCount,
-      skippedApprovedCount,
-      settlements: resultSettlements,
-    };
+      for (const { helperId, _count } of counts) {
+        const data = { activityCount: _count._all, unitPrice, amount: _count._all * unitPrice };
+        let id = ids.get(helperId);
+        if (id) {
+          const updated = await tx.monthlySettlement.updateMany({ where: { id, status: "PENDING" }, data });
+          updatedPendingCount += updated.count;
+        } else {
+          const created = await tx.monthlySettlement.create({ data: { helperId, year, month, ...data } });
+          id = created.id;
+          createdCount++;
+        }
+        settlements.push((await this.getSettlement(id, tx))!);
+      }
+
+      return {
+        month: monthStr, createdCount, updatedPendingCount,
+        skippedApprovedCount: settlements.length - createdCount - updatedPendingCount,
+        settlements,
+      };
+    });
   }
 
   async approveSettlement(id: string, adminUserId?: string): Promise<Settlement> {
-    const s = await this.prisma.monthlySettlement.findUnique({ where: { id } });
-    if (!s) {
-      throw new AppError(404, "NOT_FOUND", "Settlement not found");
-    }
-    if (s.status !== "PENDING") {
-      throw new AppError(409, "CONFLICT", "Settlement is not pending", "SETTLEMENT_NOT_PENDING");
-    }
-
-    await this.prisma.monthlySettlement.update({
-      where: { id },
-      data: {
-        status: "APPROVED",
-        approvedAt: new Date(),
-        reviewedByUserId: adminUserId ?? null,
-      },
+    return this.prisma.$transaction(async tx => {
+      const { count } = await tx.monthlySettlement.updateMany({
+        where: { id, status: "PENDING" },
+        data: { status: "APPROVED", approvedAt: new Date(), reviewedByUserId: adminUserId ?? null },
+      });
+      const row = await this.getSettlement(id, tx);
+      if (!row) throw new AppError(404, "NOT_FOUND", "Settlement not found");
+      if (!count) throw new AppError(409, "CONFLICT", "Settlement is not pending", "SETTLEMENT_NOT_PENDING");
+      return row;
     });
-
-    return (await this.getSettlement(id))!;
   }
 
   async cancelSettlement(id: string, _adminUserId?: string): Promise<Settlement> {
-    const s = await this.prisma.monthlySettlement.findUnique({ where: { id } });
-    if (!s) {
-      throw new AppError(404, "NOT_FOUND", "Settlement not found");
-    }
-    if (s.status !== "APPROVED") {
-      throw new AppError(409, "CONFLICT", "Only approved settlements can be cancelled");
-    }
-
-    const helperId = s.helperId;
-    const approvedTotal = await this.prisma.monthlySettlement.aggregate({
-      _sum: { amount: true },
-      where: { helperId, status: "APPROVED" },
+    return this.prisma.$transaction(async tx => {
+      // Reversals in different months draw on the same manager's balance.
+      await tx.$queryRaw`SELECT h."id" FROM "HelperProfile" h JOIN "MonthlySettlement" s
+        ON s."helperId" = h."id" WHERE s."id" = ${id} FOR UPDATE OF h`;
+      const s = await tx.monthlySettlement.findUnique({ where: { id } });
+      if (!s) throw new AppError(404, "NOT_FOUND", "Settlement not found");
+      if (s.status !== "APPROVED") {
+        throw new AppError(409, "CONFLICT", "Only approved settlements can be cancelled");
+      }
+      const remaining = await tx.monthlySettlement.aggregate({
+        _sum: { amount: true },
+        where: { helperId: s.helperId, id: { not: id }, status: "APPROVED" },
+      });
+      const { paid, requested } = await withdrawalTotals(tx, s.helperId);
+      if ((remaining._sum.amount ?? 0) < paid + requested) {
+        throw new AppError(
+          409, "CONFLICT", "Settlement reversal would make helper balance negative",
+          "SETTLEMENT_REVERSAL_WOULD_NEGATE_BALANCE",
+        );
+      }
+      await tx.monthlySettlement.update({ where: { id }, data: { status: "CANCELLED" } });
+      return (await this.getSettlement(id, tx))!;
     });
-    const paidTotal = await this.prisma.withdrawal.aggregate({
-      _sum: { amount: true },
-      where: { helperId, status: "PAID" },
-    });
-
-    const totalApproved = approvedTotal._sum.amount ?? 0;
-    const totalPaid = paidTotal._sum.amount ?? 0;
-
-    if (totalApproved - s.amount < totalPaid) {
-      throw new AppError(
-        409,
-        "CONFLICT",
-        "Settlement reversal would make helper balance negative",
-        "SETTLEMENT_REVERSAL_WOULD_NEGATE_BALANCE",
-      );
-    }
-
-    await this.prisma.monthlySettlement.update({
-      where: { id },
-      data: { status: "CANCELLED" },
-    });
-
-    return (await this.getSettlement(id))!;
   }
 
   // Withdrawals
   async listWithdrawals(query: WithdrawalQuery): Promise<{ items: Withdrawal[]; pageInfo: PageInfo }> {
-    const where: any = {};
+    const where: Prisma.WithdrawalWhereInput = {};
     if (query.month) {
-      const { year, month: mNum } = parseYearMonth(query.month);
-      where.requestedAt = {
-        gte: new Date(Date.UTC(year, mNum - 1, 1)),
-        lt: new Date(Date.UTC(year, mNum, 1)),
-      };
+      where.requestedAt = withdrawalMonth(query.month);
     }
     if (query.status) {
       where.status = query.status;
@@ -2999,7 +2849,7 @@ export class PrismaAdminRepository implements AdminRepository {
       where,
       take: limit + 1,
       ...(query.cursor ? { cursor: { id: query.cursor }, skip: 1 } : {}),
-      orderBy: { requestedAt: "desc" },
+      orderBy: [{ requestedAt: "desc" }, { id: "desc" }],
       include: { helper: { include: { user: true } } },
     });
 
@@ -3042,48 +2892,25 @@ export class PrismaAdminRepository implements AdminRepository {
   }
 
   async markWithdrawalPaid(id: string, paidAt?: string, adminUserId?: string): Promise<Withdrawal> {
-    const w = await this.prisma.withdrawal.findUnique({ where: { id } });
-    if (!w) {
-      throw new AppError(404, "NOT_FOUND", "Withdrawal not found");
-    }
-    if (w.status !== "REQUESTED") {
-      throw new AppError(409, "CONFLICT", "Withdrawal is not requested", "WITHDRAWAL_NOT_REQUESTED");
-    }
-
-    await this.prisma.withdrawal.update({
-      where: { id },
-      data: {
-        status: "PAID",
-        paidAt: paidAt ? new Date(paidAt) : new Date(),
-        reviewedByUserId: adminUserId ?? null,
-      },
+    return this.decideWithdrawal(id, {
+      status: "PAID", paidAt: paidAt ? new Date(paidAt) : new Date(), reviewedByUserId: adminUserId ?? null,
     });
-
-    return (await this.getWithdrawal(id))!;
   }
 
   async rejectWithdrawal(id: string, reason: string, adminUserId?: string): Promise<Withdrawal> {
-    const w = await this.prisma.withdrawal.findUnique({ where: { id } });
-    if (!w) {
-      throw new AppError(404, "NOT_FOUND", "Withdrawal not found");
-    }
-    if (w.status !== "REQUESTED") {
-      throw new AppError(409, "CONFLICT", "Withdrawal is not requested", "WITHDRAWAL_NOT_REQUESTED");
-    }
     if (!reason || reason.trim().length === 0) {
       throw new AppError(400, "VALIDATION_ERROR", "Rejection reason is required");
     }
-
-    await this.prisma.withdrawal.update({
-      where: { id },
-      data: {
-        status: "REJECTED",
-        rejectionReason: reason,
-        rejectedAt: new Date(),
-        reviewedByUserId: adminUserId ?? null,
-      },
+    return this.decideWithdrawal(id, {
+      status: "REJECTED", rejectionReason: reason.trim(), rejectedAt: new Date(), reviewedByUserId: adminUserId ?? null,
     });
+  }
 
-    return (await this.getWithdrawal(id))!;
+  private async decideWithdrawal(id: string, data: Prisma.WithdrawalUpdateManyMutationInput) {
+    const { count } = await this.prisma.withdrawal.updateMany({ where: { id, status: "REQUESTED" }, data });
+    const row = await this.getWithdrawal(id);
+    if (!row) throw new AppError(404, "NOT_FOUND", "Withdrawal not found");
+    if (!count) throw new AppError(409, "CONFLICT", "Withdrawal is not requested", "WITHDRAWAL_NOT_REQUESTED");
+    return row;
   }
 }
