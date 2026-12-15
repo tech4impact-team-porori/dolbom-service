@@ -13,6 +13,8 @@ import { registerAdminRoutes } from "./modules/admin/admin-routes.js";
 import { PrismaAuthRepository, type AuthRepository } from "./modules/auth/auth-repository.js";
 import { registerAuthRoutes } from "./modules/auth/auth-routes.js";
 import { registerHealthRoutes } from "./modules/health/health-routes.js";
+import { registerProductRoutes } from "./modules/requests/product-routes.js";
+import { registerVisitRoutes } from "./modules/requests/visit-routes.js";
 import { createPrismaClient } from "./plugins/prisma.js";
 
 interface BuildAppOptions {
@@ -38,6 +40,9 @@ export async function buildApp(options: BuildAppOptions) {
   });
 
   app.decorateRequest("auth", null);
+  app.addHook("onRequest", async (_request, reply) => {
+    reply.header("Cache-Control", "no-store");
+  });
   app.addContentTypeParser("application/json", { parseAs: "string" }, (_req, body: string, done) => {
     if (!body || body.trim() === "") {
       done(null, {});
@@ -58,28 +63,17 @@ export async function buildApp(options: BuildAppOptions) {
 
   let repository = options.authRepository;
   let adminRepository = options.adminRepository;
+  const prisma = "databaseUrl" in options.config ? createPrismaClient(options.config.databaseUrl) : undefined;
 
-  if (!repository || !adminRepository) {
-    if ("databaseUrl" in options.config) {
-      const prisma = createPrismaClient(options.config.databaseUrl);
-      if (!repository) {
-        repository = new PrismaAuthRepository(prisma);
-      }
-      if (!adminRepository) {
-        adminRepository = new PrismaAdminRepository(prisma);
-      }
-      app.addHook("onClose", async () => {
-        await prisma.$disconnect();
-      });
-    } else {
-      if (!repository) {
-        throw new Error("databaseUrl is required when no auth repository is supplied.");
-      }
-      if (!adminRepository) {
-        const { MemoryAdminRepository } = await import("./modules/admin/admin-repository.js");
-        adminRepository = new MemoryAdminRepository();
-      }
-    }
+  if (prisma) {
+    repository ??= new PrismaAuthRepository(prisma);
+    adminRepository ??= new PrismaAdminRepository(prisma);
+    app.addHook("onClose", async () => prisma.$disconnect());
+  }
+  if (!repository) throw new Error("databaseUrl is required when no auth repository is supplied.");
+  if (!adminRepository) {
+    const { MemoryAdminRepository } = await import("./modules/admin/admin-repository.js");
+    adminRepository = new MemoryAdminRepository();
   }
 
 
@@ -107,8 +101,11 @@ export async function buildApp(options: BuildAppOptions) {
 
   await registerHealthRoutes(app);
   await registerAuthRoutes(app, repository, options.config);
-  await registerAdminRoutes(app, adminRepository, repository);
+  if (prisma) {
+    registerVisitRoutes(app, prisma, repository);
+    registerProductRoutes(app, prisma, repository);
+  }
+  await registerAdminRoutes(app, adminRepository, repository, prisma);
   await app.ready();
   return app;
 }
-

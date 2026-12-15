@@ -6,17 +6,22 @@ import {
   AdminHelperQuerySchema,
   AdminRecipientQuerySchema,
   AdminRequestQuerySchema,
+  ApproveActivityLogRequestSchema,
   AssignHelperRequestSchema,
   CalculateSettlementsRequestSchema,
+  CallbackCancellationSchema,
+  CallbackConfirmationSchema,
   CreateAdminHelperRequestSchema,
   CreateAdminRecipientHelpRequestSchema,
   CreateAdminRecipientRequestSchema,
   DeactivateAdminHelperRequestSchema,
+  LinkRequesterSchema,
   MarkWithdrawalPaidRequestSchema,
   RejectActivityLogRequestSchema,
   RejectWithdrawalRequestSchema,
   SettlementQuerySchema,
   UnassignHelperRequestSchema,
+  UnlinkRequesterSchema,
   UpdateAdminHelperRequestSchema,
   UpdateAdminRecipientRequestSchema,
   UpdateAdminSettingsRequestSchema,
@@ -25,7 +30,10 @@ import {
 
 import { AppError } from "../../lib/errors.js";
 import { requireAdmin } from "../../plugins/admin-auth.js";
+import type { DaroriPrismaClient } from "../../plugins/prisma.js";
 import type { AuthRepository } from "../auth/auth-repository.js";
+import { linkContact } from "../recipients/linking.js";
+import { changeVisit } from "../requests/visits.js";
 import type { AdminRepository } from "./admin-repository.js";
 
 const MonthQuerySchema = z.object({
@@ -60,6 +68,7 @@ export async function registerAdminRoutes(
   app: FastifyInstance,
   adminRepository: AdminRepository,
   authRepository: AuthRepository,
+  db?: DaroriPrismaClient,
 ) {
   const adminAuth = requireAdmin(authRepository);
 
@@ -111,9 +120,37 @@ export async function registerAdminRoutes(
       adminApp.post("/recipients/:recipientId/requests", async (request, reply) => {
         const params = RecipientIdParamSchema.parse(request.params);
         const body = CreateAdminRecipientHelpRequestSchema.parse(request.body);
-        const result = await adminRepository.createRecipientHelpRequest(params.recipientId, body);
+        const key = z.string().uuid().parse(request.headers["idempotency-key"]);
+        const result = await adminRepository.createRecipientHelpRequest(params.recipientId, body, request.auth!.user.id, key);
         return reply.status(201).send(result);
       });
+
+      if (db) {
+        adminApp.post("/requests/:requestId/confirm-time", async request => {
+          const { requestId } = RequestIdParamSchema.parse(request.params);
+          const { proposedFor } = CallbackConfirmationSchema.parse(request.body);
+          await changeVisit(db, request.auth!.user, requestId, "CONFIRM_TIME", proposedFor);
+          return adminRepository.getRequest(requestId);
+        });
+
+        adminApp.post("/requests/:requestId/cancel", async request => {
+          const { requestId } = RequestIdParamSchema.parse(request.params);
+          CallbackCancellationSchema.parse(request.body);
+          await changeVisit(db, request.auth!.user, requestId, "CANCEL");
+          return adminRepository.getRequest(requestId);
+        });
+
+        for (const action of ["link-requester", "unlink-requester"]) {
+          adminApp.post(`/recipients/:recipientId/${action}`, async request => {
+            const { recipientId } = RecipientIdParamSchema.parse(request.params);
+            const input = action === "link-requester"
+              ? LinkRequesterSchema.parse(request.body)
+              : UnlinkRequesterSchema.parse(request.body);
+            await linkContact(db, recipientId, request.auth!.user.id, input);
+            return adminRepository.getRecipient(recipientId);
+          });
+        }
+      }
 
       // ==========================================
       // Activity Logs
@@ -136,6 +173,7 @@ export async function registerAdminRoutes(
 
       adminApp.post("/activity-logs/:activityLogId/approve", async (request, reply) => {
         const params = ActivityLogIdParamSchema.parse(request.params);
+        ApproveActivityLogRequestSchema.parse(request.body ?? {});
         const adminUserId = request.auth?.user.id;
         const result = await adminRepository.approveActivityLog(params.activityLogId, adminUserId);
         return reply.status(200).send(result);

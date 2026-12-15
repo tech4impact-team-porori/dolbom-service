@@ -1,24 +1,16 @@
-# Darori Requester/Helper MVP API Contract
+# DAROLI requester and care manager API
 
-**Contract version:** 1.0.0-draft  
-**Audience:** requester/helper frontend and shared backend teams  
-**Product authority:** `docs/srcdoc.pdf`, followed by explicitly approved MVP decisions in this document  
+**Pilot revision:** 2026-12-13, supersedes the 1.0.0 draft
+
+**Audience:** `dolbom-app` and `dolbom-service` developers
+
 **API style:** HTTPS JSON over the shared Fastify backend
 
 ## 1. Contract Status
 
-This document is the frontend integration target for the requester/helper MVP. It is complete enough for the frontend team to build typed clients, mocks, loading states, error states, and role-specific screens.
+This is the implemented, PostgreSQL-backed pilot, not a claim about a deployed revision. The [Zod schemas](../packages/contracts/src/index.ts) and [visit routes](../apps/api/src/modules/requests/visit-routes.ts) define the wire format. Coordinate changes with the mobile web app; the original Expo client is a separate authentication prototype.
 
-The following endpoints already exist in the backend:
-
-- `GET /health`
-- `POST /auth/login`
-- `GET /auth/me`
-- `POST /auth/logout`
-
-Recipient, request, action, and message endpoints are specified here but are not implemented yet. Until the backend reports that a route is available, the frontend must use mocks based on this contract rather than assume the route is deployed.
-
-The frontend must never connect directly to PostgreSQL or receive database credentials.
+See the [admin contract](dolbom-manager-admin-mvp-v1.md) for phone intake, verification, callbacks, assignment, review and finance. A phone-only household needs **no login or app**. Neither frontend connects to PostgreSQL.
 
 ## 2. Base URL and Transport
 
@@ -28,7 +20,7 @@ Local API base URL:
 http://localhost:4000
 ```
 
-Each deployed environment supplies its own base URL through frontend environment configuration. Endpoint paths in this document are appended directly to that base URL.
+Paths below are relative to Fastify. The mobile site calls `/api/auth/*`, `/api/recipients*` and `/api/requests*` on its own origin; Next rewrites those paths to `INTERNAL_API_URL` without `/api`. Use HTTPS outside local development. Responses use `Cache-Control: no-store`.
 
 All JSON requests use:
 
@@ -47,7 +39,7 @@ fetch(`${API_URL}/auth/me`, {
 });
 ```
 
-Frontend JavaScript cannot and must not read the session cookie.
+Frontend JavaScript cannot and must not read the session cookie. `COOKIE_SECURE=false` uses `SameSite=Lax` locally. HTTPS deployments use `COOKIE_SECURE=true` (`SameSite=None; Secure; Partitioned`). Web login never returns a bearer token.
 
 ### 2.2 Native authentication
 
@@ -79,11 +71,11 @@ This contract exposes requester/helper operations only. If `/auth/me` returns `A
 
 - A requester is the authenticated account that submits care requests.
 - A recipient is the person receiving care.
-- For the MVP, one requester account manages exactly one recipient.
-- A recipient has at most one active helper assignment.
+- A requester may manage zero, one or multiple recipients. Each recipient has at most one designated contact and one active helper assignment.
+- Requester access requires both the recipient's current link and the request's recorded requester to match. The first verified link picks up calls for that recipient without a requester, not another contact's visits. Unlinking revokes access; archived recipients are hidden.
 - The requester never selects or submits a helper ID.
-- The backend derives the recipient and active helper assignment when a request is created.
-- A helper may see only actively assigned recipients and requests.
+- The backend checks the selected recipient and resolves the active assignment. No regional broadcast or public listing.
+- A manager sees a booking only if both the current assignment and that booking point to their helper profile. A helper **profile ID** is not necessarily the login user ID.
 - Only a helper whose status is `ACTIVE` may accept, propose a time, complete work, or send operational messages.
 
 ### 3.3 Request lifecycle
@@ -92,14 +84,17 @@ This contract exposes requester/helper operations only. If `/auth/me` returns `A
 REQUESTED --helper accepts requested time--> CONFIRMED
 REQUESTED --helper proposes another time--> PROPOSED
 PROPOSED  --requester confirms proposal---> CONFIRMED
-REQUESTED --requester cancels-------------> CANCELLED
+REQUESTED or PROPOSED --requester cancels--> CANCELLED
 CONFIRMED --helper completes--------------> COMPLETED
+COMPLETED --helper submits actual work---> PENDING_REVIEW (separate log)
 ```
 
 Rules:
 
 - `exactTimeRequired: true` prevents an alternate-time proposal.
-- Requesters may cancel only while a request is `REQUESTED`.
+- The owning contact may cancel before confirmation, including while considering a proposal. No cancellation after confirmation.
+- For staff-entered calls only, the coordinator may record confirmation of the exact proposal or pre-confirmation cancellation after calling back. This never changes who owns the booking. A time mentioned in a message is not a confirmation.
+- Assignment changes wait for cancellation or completion **and** an approved report. Unanswered requests also block switching.
 - Helpers cannot cancel requests.
 - Clients cannot write `status` directly.
 - Every transition uses a named action endpoint.
@@ -119,7 +114,7 @@ Rules:
 - Response fields documented as nullable are returned as `null` when unavailable.
 - Response fields are not silently omitted unless explicitly marked optional.
 - Request bodies reject undocumented fields.
-- Server-owned fields such as user IDs, role, helper ID, status, and timestamps are never accepted from clients.
+- Do not send actor IDs, role, helper ID, status or server audit timestamps. The forms below accept only the listed inputs.
 
 ### 4.3 Pagination
 
@@ -180,13 +175,18 @@ Stable business reasons:
 | Reason | Used when |
 | --- | --- |
 | `NO_MANAGED_RECIPIENT` | Requester has no provisioned recipient |
+| `RECIPIENT_REQUIRED` | More than one recipient; ask which person needs care |
+| `RECIPIENT_ARCHIVED` | Cannot book an archived recipient |
 | `NO_ACTIVE_HELPER_ASSIGNMENT` | Recipient has no active helper assignment |
+| `INTAKE_KEY_REUSED` | Same actor and retry key, different recipient or booking data |
 | `HELPER_NOT_ACTIVE` | Helper account is authenticated but not operationally active |
 | `INVALID_REQUEST_TRANSITION` | Action is incompatible with the current request status |
 | `EXACT_TIME_CHANGE_FORBIDDEN` | Helper proposes another time for an exact-time request |
-| `MESSAGE_THREAD_CLOSED` | User attempts to send after completion or cancellation |
+| `MESSAGE_THREAD_CLOSED` | Conversation is closed or has no eligible counterpart |
+| `ACTIVITY_LOG_CHANGED` | Reload the latest report before editing |
+| `ACTIVITY_LOG_NOT_EDITABLE` | Not completed, already submitted, approved or non-manual |
 
-Frontend behavior must branch on `code` and `reason`, never on the English `message` text.
+Branch on `code` and optional `reason`, never `message`. Display localized fallback text, not server diagnostics. An unexpected failure returns a generic `INTERNAL_ERROR`. See the admin contract for `CONTACT_CHANGED` and `LINK_CODE_INVALID`.
 
 ## 5. Enumerations
 
@@ -206,7 +206,7 @@ Frontend behavior must branch on `code` and `reason`, never on the English `mess
 
 ### 5.3 Request care type
 
-The request-creation UI exposes the five choices specified by the product PDF.
+Both app and phone intake accept these six values (`BookingCareTypeSchema`):
 
 | API value | Korean UI label |
 | --- | --- |
@@ -214,7 +214,10 @@ The request-creation UI exposes the five choices specified by the product PDF.
 | `COMPANIONSHIP` | 동행 |
 | `HOME_HELP` | 집안일 도움 |
 | `MEAL_SUPPORT` | 식사 지원 |
+| `PICKUP` | 등하원 픽업 |
 | `OTHER` | 기타 |
+
+Also render `GENERAL`, `COMMUNITY` and `EMERGENCY` on older bookings. These are read-only booking labels, not new dispatch options. Actual activity types are a separate vocabulary (section 7.6).
 
 ### 5.4 Request status
 
@@ -234,6 +237,8 @@ The request-creation UI exposes the five choices specified by the product PDF.
 - `CANCEL`
 - `COMPLETE`
 - `SEND_MESSAGE`
+- `WRITE_LOG`
+- `VIEW_LOG`
 
 `availableActions` is calculated by the backend for the authenticated user. It helps the frontend render controls, but it does not replace server authorization.
 
@@ -331,14 +336,17 @@ Requester example:
 }
 ```
 
-### 6.6 RequestListItem
+### 6.6 RequestListItem (`VisitSummary`)
 
 ```json
 {
   "id": "00000000-0000-4000-8000-000000000401",
+  "source": "PHONE",
   "careType": "COMPANIONSHIP",
   "status": "REQUESTED",
   "requestedFor": "2026-09-01T05:00:00Z",
+  "exactTimeRequired": false,
+  "proposedFor": null,
   "confirmedFor": null,
   "recipient": {
     "id": "00000000-0000-4000-8000-000000000101",
@@ -355,11 +363,14 @@ Requester example:
 }
 ```
 
-### 6.7 RequestDetail
+`source` is `APP`, `PHONE` or `LEGACY` (unknown recorder). Linking later does not change it. Only helpers viewing completed visits get `logStatus` (null until the first save; otherwise `DRAFT`, `PENDING_REVIEW`, `REJECTED` or `APPROVED`).
+
+### 6.7 RequestDetail (`VisitDetail`)
 
 ```json
 {
   "id": "00000000-0000-4000-8000-000000000401",
+  "source": "PHONE",
   "careType": "COMPANIONSHIP",
   "status": "PROPOSED",
   "requestedFor": "2026-09-01T05:00:00Z",
@@ -369,6 +380,7 @@ Requester example:
   "notes": "병원 진료 후 귀가 동행이 필요합니다.",
   "cancelledAt": null,
   "completedAt": null,
+  "approvedActivity": null,
   "createdAt": "2026-08-23T10:00:00Z",
   "updatedAt": "2026-08-23T10:05:00Z",
   "recipient": {
@@ -382,11 +394,21 @@ Requester example:
     "name": "김도움",
     "status": "ACTIVE"
   },
-  "availableActions": ["CONFIRM_TIME", "SEND_MESSAGE"]
+  "availableActions": ["CANCEL", "CONFIRM_TIME", "SEND_MESSAGE"]
 }
 ```
 
-`helper` is nullable for historical or exceptional records. New requests created through this contract require an active assignment and therefore return a helper.
+`helper` may be null on calls awaiting assignment or legacy records. App creation requires an active assignment. `notes` here are the original **booking** instructions, not report notes. `completedAt` is null for the household. `approvedActivity` is null except on a completed request with an approved report viewed by the designated contact. Its entire non-null shape is:
+
+```json
+{
+  "startTime": "2026-09-01T06:00:00.000Z",
+  "endTime": "2026-09-01T06:45:00.000Z",
+  "activityType": "GENERAL"
+}
+```
+
+Never return the report ID, status, text, location, participants, notes, review reason, images, GPS, verification or payment data to the household. Do not fetch the staff report and hide fields in the UI.
 
 ### 6.8 RequestMessage
 
@@ -480,7 +502,11 @@ After success, the frontend clears its local authenticated state and routes to l
 
 ## 7.3 Recipients
 
-Recipient endpoints are read-only in this contract. Recipient provisioning, editing, deletion, and helper assignment belong to the admin contract.
+Recipient profile changes, archive/restore and assignments belong to the admin contract.
+
+### `POST /recipients/link-code`
+
+Requester only, no body or `{}`. Returns `200` with `{ "code": "003456789", "expiresAt": "2026-12-13T07:10:00.000Z" }`. Keep all nine digits as a string. A new code replaces the previous one. Show it **in person** to the coordinator who verifies the relationship and consumes it within ten minutes. Each recipient requires its own exchange. A code alone cannot link an account over the phone.
 
 ### `GET /recipients`
 
@@ -490,10 +516,10 @@ Authentication: requester or helper
 
 Role behavior:
 
-- Requester: returns zero or one managed recipient.
+- Requester: returns all currently linked recipients.
 - Helper: returns actively assigned recipients only.
 
-Query parameters: `limit`, `cursor`
+Query parameters: `limit`, `cursor`. Order: name then ID, ascending.
 
 Success: `200 OK`
 
@@ -523,7 +549,7 @@ Success: `200 OK`
 
 Authorization:
 
-- A requester may read only their managed recipient.
+- A requester may read only their linked recipients.
 - A helper may read only a currently assigned recipient.
 - Unknown and unauthorized IDs both return `404 NOT_FOUND` to prevent record discovery.
 
@@ -537,8 +563,8 @@ Authentication: requester or helper
 
 Role behavior:
 
-- Requester: returns only requests created by the authenticated requester.
-- Helper: returns only requests assigned to the authenticated helper.
+- Requester: both app bookings and eligible phone bookings, including calls linked after intake.
+- Helper: only bookings on the helper's current assignments. Past visits do not move to a new manager.
 
 Query parameters:
 
@@ -554,14 +580,17 @@ Success: `200 OK` with paginated `RequestListItem` objects.
 
 ### `POST /requests`
 
-Creates a new request from the PDF's requester form.
+Creates one dated request, not a recurring series.
 
 Authentication: requester only
+
+Header: `Idempotency-Key: <uuid>` is optional here but sent by the web form. Reuse that key for a retry of the same submission. The API keys it by the authenticated recorder and checks recipient, care type, time, exact-time flag and normalized notes. A match returns the same visit ID and current state (`201`); changing the payload conflicts. Without a key there is no retry guarantee. Phone intake via the admin endpoint **requires** the header.
 
 Request body:
 
 ```json
 {
+  "recipientId": "00000000-0000-4000-8000-000000000101",
   "careType": "COMPANIONSHIP",
   "requestedFor": "2026-09-01T05:00:00Z",
   "exactTimeRequired": false,
@@ -571,11 +600,11 @@ Request body:
 
 Validation:
 
-- `careType`: one of the five public request care types
+- `careType`: one of the six new booking types
 - `requestedFor`: required future RFC 3339 timestamp
 - `exactTimeRequired`: required boolean
 - `notes`: nullable string, trimmed, maximum 2,000 characters
-- `recipientId`: not accepted; derived from the authenticated requester
+- `recipientId`: UUID; may be omitted only for exactly one linked, non-archived recipient. An unrelated ID returns `404`.
 - `helperId`: not accepted; derived from the active recipient assignment
 - `status`: not accepted; server creates `REQUESTED`
 
@@ -584,6 +613,7 @@ Success: `201 Created` with `RequestDetail`.
 Conflict failures:
 
 - `409 CONFLICT`, reason `NO_MANAGED_RECIPIENT`
+- `409 CONFLICT`, reason `RECIPIENT_REQUIRED`, `RECIPIENT_ARCHIVED` or `INTAKE_KEY_REUSED`
 - `409 CONFLICT`, reason `NO_ACTIVE_HELPER_ASSIGNMENT`
 
 No record is created when a conflict occurs.
@@ -596,7 +626,7 @@ Authentication: requester or helper
 Success: `200 OK`  
 Unknown or unauthorized request: `404 NOT_FOUND`
 
-The response includes `availableActions`, allowing the frontend to render the PDF's accept, propose, confirm, cancel, message, and complete controls.
+Use `availableActions` for controls, including manual reporting. The server checks the current state again on each write.
 
 ### `POST /requests/:requestId/accept`
 
@@ -615,7 +645,7 @@ Failures:
 - `404 NOT_FOUND` for unknown or unassigned requests
 - `409 CONFLICT`, reason `INVALID_REQUEST_TRANSITION`
 
-After success, the frontend may navigate to the activity-verification screen described by the PDF. GPS activity APIs are outside this MVP contract; until they are implemented, the manual-completion action remains available.
+Acceptance fixes the time. It does not complete the visit or create a report.
 
 ### `POST /requests/:requestId/propose-time`
 
@@ -665,16 +695,17 @@ Failures:
 
 ### `POST /requests/:requestId/cancel`
 
-Cancels a newly requested request. This matches the requester-detail PDF mockup, which shows cancellation while the request is `REQUESTED`.
+Cancels an unconfirmed request, including one with a proposed time.
 
 Authentication: owning requester  
 Request body: none  
-Required status: `REQUESTED`  
-Transition: `REQUESTED -> CANCELLED`  
-Server update: sets `cancelledAt`  
+Required status: `REQUESTED` or `PROPOSED`
+
+Transition: `REQUESTED | PROPOSED -> CANCELLED`. The server records the cancellation time and actor.
+
 Success: `200 OK` with updated `RequestDetail`
 
-No cancellation reason is required because the PDF specifies a confirmation dialog but no reason field.
+Confirm in the UI. Do not send a reason, penalty or arbitrary status.
 
 Failures:
 
@@ -683,7 +714,7 @@ Failures:
 
 ### `POST /requests/:requestId/complete`
 
-Manually completes confirmed care. This preserves the PDF's manual-completion fallback when GPS is unavailable.
+Manually completes confirmed care once and records manual verification. Open the report workspace after success; this operation is neither report approval nor settlement.
 
 Authentication: active assigned helper  
 Request body: none  
@@ -700,7 +731,7 @@ Failures:
 
 ## 7.5 Request Messages
 
-Messages exist inside a request and are visible only to its owning requester and assigned helper.
+Messages belong to one request and are visible only to its owning requester and assigned helper. No administrator conversation endpoint exists.
 
 ### `GET /requests/:requestId/messages`
 
@@ -735,7 +766,7 @@ Success: `200 OK`
 
 Unknown or unauthorized request: `404 NOT_FOUND`.
 
-Completed and cancelled conversations remain readable.
+Completed and cancelled conversations remain readable only while the viewer still has access to the visit.
 
 ### `POST /requests/:requestId/messages`
 
@@ -762,7 +793,36 @@ Failures:
 
 - `403 FORBIDDEN`, reason `HELPER_NOT_ACTIVE`, when a non-active helper sends
 - `404 NOT_FOUND`
-- `409 CONFLICT`, reason `MESSAGE_THREAD_CLOSED`, after completion or cancellation
+- `409 CONFLICT`, reason `MESSAGE_THREAD_CLOSED`, after completion or cancellation or without a linked contact and eligible assigned manager
+
+## 7.6 Manual activity reports
+
+Only the active assigned manager can use these routes, only after `COMPLETED`. Other roles receive `403`, out-of-scope IDs `404`, and unfinished visits `409 ACTIVITY_LOG_NOT_EDITABLE`.
+
+| Method and path | Input | Success (`200`) |
+| --- | --- | --- |
+| `GET /requests/:requestId/activity-log` | None | `{ visit: VisitSummary, log: HelperActivityLog \| null }` |
+| `POST /requests/:requestId/activity-log/draft` | Manual activity | `HelperActivityLog`, `DRAFT`; invisible to review |
+| `POST /requests/:requestId/activity-log` | Manual activity with content | `HelperActivityLog`, `PENDING_REVIEW` |
+
+Example first submission:
+
+```json
+{
+  "startTime": "2026-09-01T06:00:00.000Z",
+  "endTime": "2026-09-01T06:45:00.000Z",
+  "activityType": "GENERAL",
+  "participantCount": 1,
+  "locationText": "복지관",
+  "content": "귀가 동행",
+  "notes": null
+}
+```
+
+- `startTime < endTime <= now`, in UTC. The **Seoul date of the start** sets the activity and settlement month. `activityType` must be `GENERAL`, `PICKUP`, `COMMUNITY`, `EMERGENCY` or `OTHER`; choose what happened, not a conversion of `careType`.
+- `participantCount` is an integer from 1 to 2,147,483,647. Trim `content` (required string, max 2,000; may be empty in a draft only). `locationText` (200) and `notes` (2,000) are optional and nullable. Do not supply GPS, photos, actor IDs, approval or verification fields.
+- `HelperActivityLog` returns these seven fields (location, notes and legacy count may be null) plus `id`, `status`, `reviewNote` (nullable) and `updatedAt`. On every subsequent save or submission send the exact last `updatedAt` as `expectedUpdatedAt`; omit on first write. On `409 ACTIVITY_LOG_CHANGED` reload, do not overwrite.
+- There is one log per visit. Edit only manual `DRAFT` or `REJECTED` logs. Corrections preserve the ID. Submission clears the old review decision. A submitted or approved report is read-only (`409 ACTIVITY_LOG_NOT_EDITABLE`). Staff decide each report separately. Approval enables the family projection in 6.7 and eligibility for calculation, **not** payment.
 
 ## 8. Action Availability Matrix
 
@@ -771,7 +831,7 @@ Failures:
 | Status | Available actions |
 | --- | --- |
 | `REQUESTED` | `CANCEL`, `SEND_MESSAGE` |
-| `PROPOSED` | `CONFIRM_TIME`, `SEND_MESSAGE` |
+| `PROPOSED` | `CANCEL`, `CONFIRM_TIME`, `SEND_MESSAGE` |
 | `CONFIRMED` | `SEND_MESSAGE` |
 | `COMPLETED` | none; messages remain readable |
 | `CANCELLED` | none; messages remain readable |
@@ -784,10 +844,10 @@ Failures:
 | `REQUESTED`, exact time | `ACCEPT`, `SEND_MESSAGE` |
 | `PROPOSED` | `SEND_MESSAGE` |
 | `CONFIRMED` | `COMPLETE`, `SEND_MESSAGE` |
-| `COMPLETED` | none; messages remain readable |
+| `COMPLETED` | `WRITE_LOG` if missing or editable; otherwise `VIEW_LOG` |
 | `CANCELLED` | none; messages remain readable |
 
-Non-active helpers receive no operational actions.
+These tables assume a linked contact and an active, assigned manager with a working login. No `SEND_MESSAGE` without both parties; a proposal needs a current assignment for confirmation. Non-active managers receive `403 HELPER_NOT_ACTIVE`.
 
 ## 9. HTTP Status Summary
 
@@ -811,26 +871,20 @@ Non-active helpers receive no operational actions.
 | App startup | `GET /auth/me` |
 | Logout | `POST /auth/logout` |
 | Requester: My Requests | `GET /requests` |
-| Requester: New Request | `POST /requests` |
+| Requester: Link account | `POST /recipients/link-code`, then in-person staff verification |
+| Requester: New Request | `GET /recipients`, `POST /requests` |
 | Requester: Request Detail | `GET /requests/:id`, message endpoints, confirm-time, cancel |
 | Helper: Request List | `GET /requests` |
 | Helper: Request Detail | `GET /requests/:id`, message endpoints, accept, propose-time, complete |
 | Helper: Assigned Recipients | `GET /recipients` |
 | Helper: Recipient Detail | `GET /recipients/:id` |
+| Helper: Activity | `GET`/`POST /requests/:id/activity-log`, `POST /requests/:id/activity-log/draft` |
 
 The frontend should refetch or replace cached `RequestDetail` with every action response. It must not optimistically invent a status transition.
 
-## 11. Recommended Frontend Integration Order
+## 11. Cross-client acceptance
 
-1. Implement a single API client with the environment base URL and `credentials: "include"` on web.
-2. Integrate login, `/auth/me`, logout, and role routing.
-3. Integrate requester/helper request lists.
-4. Integrate request detail and server-provided `availableActions`.
-5. Integrate request creation.
-6. Integrate accept, proposal, confirmation, cancellation, and completion actions.
-7. Integrate messages.
-8. Integrate the helper's assigned-recipient views.
-9. Run the complete flow against staging with the real frontend origin and cookie topology.
+Use isolated synthetic accounts. Before linking, a phone call must appear only to staff and the assigned manager. Verify the link, retry receipt, message exchange, proposal and callback; then book an exact-time visit through the app. Complete both, correct a rejection on the same log and inspect the actual family JSON before and after approval. Recalculating the two approved visits in one month must leave one pending row and no transfer. See the [run guide](../README.md).
 
 ## 12. CORS and Cookie Requirements
 
@@ -843,20 +897,20 @@ The frontend should refetch or replace cached `RequestDetail` with every action 
 
 ## 13. Compatibility Policy
 
-- Adding an optional response field is backward-compatible.
+- Coordinate even additive fields with clients that validate responses using strict schemas.
 - Adding an enum value requires frontend coordination because exhaustive clients may break.
 - Removing or renaming fields, changing field meaning, narrowing accepted values, or changing transitions requires a new reviewed contract version.
 - The backend implementation and published contract must be changed together.
-- Frontends must ignore unknown response fields but must not send undocumented request fields.
+- Deploy matching contract and client revisions. Never send undocumented request fields.
 
 ## 14. Explicitly Out of Scope
 
-The following PDF features are intentionally excluded from the requester/helper request MVP contract and require later contracts:
+The following are not requester/helper pilot features. Some operations belong exclusively to the [coordinator API](dolbom-manager-admin-mvp-v1.md):
 
 - Public helper application and onboarding
 - Helper profile editing and service regions
 - GPS activity start/end verification
-- Activity logs, review, and resubmission
+- Standalone logs without a visit, evidence verification and staff review in the household app
 - Photo upload and storage
 - Withdrawals and monthly settlement views
 - Push notifications
@@ -865,6 +919,7 @@ The following PDF features are intentionally excluded from the requester/helper 
 - Helper-recipient assignment management
 - Request editing or deletion
 - Helper cancellation
+- Broadcast dispatch, recurring series, public self-signup and multiple contacts per recipient
 
 ## 15. Frontend Handoff Checklist
 
@@ -874,7 +929,7 @@ The following PDF features are intentionally excluded from the requester/helper 
 - Treat `401` as session loss and route to login.
 - Use `code` and `reason` for error behavior.
 - Render actions from `availableActions` while still handling `403` and `409` responses.
-- Do not send user ID, recipient ID, helper ID, role, status, sender ID, or timestamps when the server derives them.
+- Send the selected recipient ID, never server-owned fields. Keep the same retry key on an ambiguous response.
 - Localize UTC timestamps for Asia/Seoul.
 - Support all documented request statuses and care-type labels.
 - Keep completed/cancelled conversations readable and disable message input.
@@ -888,15 +943,19 @@ The following PDF features are intentionally excluded from the requester/helper 
 | `POST` | `/auth/login` | Public | Implemented |
 | `GET` | `/auth/me` | Authenticated | Implemented |
 | `POST` | `/auth/logout` | Authenticated | Implemented |
-| `GET` | `/recipients` | Requester/helper | Contracted; backend pending |
-| `GET` | `/recipients/:recipientId` | Requester/helper | Contracted; backend pending |
-| `GET` | `/requests` | Requester/helper | Contracted; backend pending |
-| `POST` | `/requests` | Requester | Contracted; backend pending |
-| `GET` | `/requests/:requestId` | Requester/helper | Contracted; backend pending |
-| `POST` | `/requests/:requestId/accept` | Active assigned helper | Contracted; backend pending |
-| `POST` | `/requests/:requestId/propose-time` | Active assigned helper | Contracted; backend pending |
-| `POST` | `/requests/:requestId/confirm-time` | Owning requester | Contracted; backend pending |
-| `POST` | `/requests/:requestId/cancel` | Owning requester | Contracted; backend pending |
-| `POST` | `/requests/:requestId/complete` | Active assigned helper | Contracted; backend pending |
-| `GET` | `/requests/:requestId/messages` | Owning requester/assigned helper | Contracted; backend pending |
-| `POST` | `/requests/:requestId/messages` | Owning requester/active assigned helper | Contracted; backend pending |
+| `GET` | `/recipients` | Requester/active helper | Implemented |
+| `GET` | `/recipients/:recipientId` | Requester/active helper | Implemented |
+| `POST` | `/recipients/link-code` | Requester | Implemented |
+| `GET` | `/requests` | Requester/active helper | Implemented |
+| `POST` | `/requests` | Requester | Implemented |
+| `GET` | `/requests/:requestId` | Requester/active helper | Implemented |
+| `POST` | `/requests/:requestId/accept` | Active assigned helper | Implemented |
+| `POST` | `/requests/:requestId/propose-time` | Active assigned helper | Implemented |
+| `POST` | `/requests/:requestId/confirm-time` | Owning requester | Implemented |
+| `POST` | `/requests/:requestId/cancel` | Owning requester | Implemented |
+| `POST` | `/requests/:requestId/complete` | Active assigned helper | Implemented |
+| `GET` | `/requests/:requestId/messages` | Owning requester/active assigned helper | Implemented |
+| `POST` | `/requests/:requestId/messages` | Owning requester/active assigned helper | Implemented |
+| `GET` | `/requests/:requestId/activity-log` | Active assigned helper | Implemented |
+| `POST` | `/requests/:requestId/activity-log/draft` | Active assigned helper | Implemented |
+| `POST` | `/requests/:requestId/activity-log` | Active assigned helper | Implemented |
