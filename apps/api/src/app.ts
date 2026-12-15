@@ -13,6 +13,7 @@ import { registerAdminRoutes } from "./modules/admin/admin-routes.js";
 import { PrismaAuthRepository, type AuthRepository } from "./modules/auth/auth-repository.js";
 import { registerAuthRoutes } from "./modules/auth/auth-routes.js";
 import { registerHealthRoutes } from "./modules/health/health-routes.js";
+import { registerProductRoutes } from "./modules/requests/product-routes.js";
 import { registerVisitRoutes } from "./modules/requests/visit-routes.js";
 import { createPrismaClient } from "./plugins/prisma.js";
 
@@ -100,7 +101,10 @@ export async function buildApp(options: BuildAppOptions) {
 
   await registerHealthRoutes(app);
   await registerAuthRoutes(app, repository, options.config);
-  if (prisma) registerVisitRoutes(app, prisma, repository);
+  if (prisma) {
+    registerVisitRoutes(app, prisma, repository);
+    registerProductRoutes(app, prisma, repository);
+  }
   await registerAdminRoutes(app, adminRepository, repository, prisma);
   await app.ready();
   return app;

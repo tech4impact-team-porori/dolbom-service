@@ -20,16 +20,39 @@ export function recipientScope(actor: Actor): Prisma.RecipientWhereInput {
   return {
     archivedAt: null,
     ...(actor.role === "REQUESTER"
-      ? { requesterUserId: actor.id }
+      ? {
+          OR: [
+            { requesterUserId: actor.id },
+            { householdLinks: { some: { memberUserId: actor.id, status: "APPROVED" } } },
+          ],
+        }
       : { assignments: { some: { ...activeAssignment(), helper: { userId: actor.id, helperStatus: "ACTIVE" } } } }),
   };
 }
 
-export function visitScope(actor: Actor): Prisma.HelpRequestWhereInput {
+export type MemberPair = { recipientId: string; primaryUserId: string };
+
+// Household members see exactly the visits booked under the primary their link
+// is bound to, for that recipient only. Links are revoked when staff unlink the
+// contact, so an approved pair always names the current primary; visits booked
+// under a previous primary never match a pair.
+export async function memberLinkPairs(db: Tx, userId: string): Promise<MemberPair[]> {
+  return db.householdLink.findMany({
+    where: { memberUserId: userId, status: "APPROVED" },
+    select: { recipientId: true, primaryUserId: true },
+  });
+}
+
+export function visitScope(actor: Actor, pairs: MemberPair[] = []): Prisma.HelpRequestWhereInput {
   return {
     recipient: recipientScope(actor),
     ...(actor.role === "REQUESTER"
-      ? { requesterUserId: actor.id }
+      ? {
+          OR: [
+            { requesterUserId: actor.id, recipient: { requesterUserId: actor.id } },
+            ...pairs.map(pair => ({ recipientId: pair.recipientId, requesterUserId: pair.primaryUserId })),
+          ],
+        }
       : { helperProfile: { userId: actor.id, helperStatus: "ACTIVE" } }),
   };
 }
@@ -45,8 +68,9 @@ export function bookedBy({ recordedBy }: { recordedBy: { role: UserRole } | null
 export function visitRelations() {
   return {
     recordedBy: recorder,
+    verification: { select: { startedAt: true, endedAt: true, manuallyCompleted: true } },
     activityLog: { select: {
-      status: true, activityType: true, startTime: true, endTime: true, updatedAt: true, isManual: true,
+      status: true, activityType: true, startTime: true, endTime: true, updatedAt: true, isManual: true, familyShared: true,
     } },
     recipient: {
       select: {
@@ -73,10 +97,14 @@ export function actions(row: Visit, role: UserRole): VisitAction[] {
   if (row.status === "COMPLETED") {
     if (role !== "HELPER" || !stillAssigned(row)) return result;
     const log = row.activityLog;
-    const editable = !log || (log.isManual && (log.status === "DRAFT" || log.status === "REJECTED"));
+    const editable = !log || log.status === "DRAFT" || log.status === "REJECTED";
     return [editable ? "WRITE_LOG" : "VIEW_LOG"];
   }
   if (role !== "HELPER" && (row.status === "REQUESTED" || row.status === "PROPOSED")) {
+    result.push("CANCEL");
+  }
+  if (role !== "HELPER" && row.status === "CONFIRMED" && row.scheduleId && !row.verification?.startedAt &&
+      (row.confirmedFor?.getTime() ?? 0) > Date.now()) {
     result.push("CANCEL");
   }
   if (!stillAssigned(row)) return result;
@@ -113,8 +141,17 @@ export function summary(row: Visit, role: UserRole): VisitSummary {
     helper: helper ? {
       id: helper.id, name: helper.name ?? helper.user?.name ?? "알 수 없음", status: helper.helperStatus,
     } : null,
+    ...(row.scheduleId && { scheduleId: row.scheduleId }),
+    ...(row.location && { location: row.location }),
     availableActions: actions(row, role),
     ...(role === "HELPER" && row.status === "COMPLETED" && { logStatus: row.activityLog?.status ?? null }),
+    // family only ever sees the review state of explicitly shared submissions — never drafts or private logs
+    ...(role === "REQUESTER" && row.status === "COMPLETED" && row.activityLog?.familyShared &&
+        ["PENDING_REVIEW", "APPROVED"].includes(row.activityLog.status) && { logStatus: row.activityLog.status }),
+    // real activity duration belongs to the manager alone; nothing private leaks to family summaries
+    ...(role === "HELPER" && row.status === "COMPLETED" && row.activityLog && {
+      activitySeconds: Math.max(0, Math.round((row.activityLog.endTime.getTime() - row.activityLog.startTime.getTime()) / 1000)),
+    }),
   };
 }
 
@@ -144,8 +181,9 @@ export function pagination({ cursor, limit = 20 }: CursorPaginationQuery) {
 }
 
 export async function listVisits(db: Tx, actor: Actor, query: CursorPaginationQuery & { status?: RequestStatus }) {
+  const pairs = actor.role === "REQUESTER" ? await memberLinkPairs(db, actor.id) : [];
   const rows = await db.helpRequest.findMany({
-    where: { ...visitScope(actor), status: query.status },
+    where: { ...visitScope(actor, pairs), status: query.status },
     include: visitRelations(),
     orderBy: [{ requestedFor: "desc" }, { id: "desc" }],
     ...pagination(query),
@@ -154,8 +192,9 @@ export async function listVisits(db: Tx, actor: Actor, query: CursorPaginationQu
 }
 
 export async function getVisit(db: Tx, actor: Actor, id: string) {
+  const pairs = actor.role === "REQUESTER" ? await memberLinkPairs(db, actor.id) : [];
   const row = await db.helpRequest.findFirst({
-    where: { id, ...visitScope(actor) }, include: visitRelations(),
+    where: { id, ...visitScope(actor, pairs) }, include: visitRelations(),
   });
   if (!row) throw new AppError(404, "NOT_FOUND", "Visit not found.");
   return row;
@@ -219,7 +258,15 @@ export async function createVisit(db: DaroriPrismaClient, actor: Actor, input: C
     }
     await lockRecipient(tx, recipientId);
     const recipient = await tx.recipient.findFirst({
-      where: { id: recipientId, ...(actor.role !== "ADMIN" && { requesterUserId: actor.id }) },
+      where: {
+        id: recipientId,
+        ...(actor.role !== "ADMIN" && {
+          OR: [
+            { requesterUserId: actor.id },
+            { householdLinks: { some: { memberUserId: actor.id, status: "APPROVED" } } },
+          ],
+        }),
+      },
       select: {
         requesterUserId: true, archivedAt: true,
         assignments: { where: activeAssignment(), select: { helperId: true } },
@@ -292,7 +339,12 @@ export async function changeVisit(
       case "COMPLETE":
         data.status = "COMPLETED";
         data.completedAt = new Date();
-        data.verification = { create: { endedAt: data.completedAt, manuallyCompleted: true } };
+        data.verification = {
+          upsert: {
+            create: { endedAt: data.completedAt, manuallyCompleted: true },
+            update: { endedAt: data.completedAt, manuallyCompleted: true },
+          },
+        };
         break;
     }
     return tx.helpRequest.update({ where: { id }, data, include: visitRelations() });

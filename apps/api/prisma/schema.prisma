@@ -69,6 +69,29 @@ enum ActivityLogStatus {
   REJECTED
 }
 
+enum RequesterKind {
+  SELF
+  GUARDIAN
+}
+
+enum HouseholdLinkStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  REVOKED
+}
+
+enum ScheduleChangeKind {
+  OCCURRENCE
+  SERIES
+}
+
+enum ScheduleChangeStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
 enum SettlementStatus {
   PENDING
   APPROVED
@@ -103,6 +126,11 @@ model User {
   cancelledVisits  HelpRequest[]     @relation("VisitCanceller")
   linkedRecipients Recipient[]       @relation("LinkedBy")
   sentMessages     RequestMessage[]
+  primaryHouseholdLinks HouseholdLink[] @relation("HouseholdPrimary")
+  memberHouseholdLinks  HouseholdLink[] @relation("HouseholdMember")
+  householdInvites      HouseholdInvite[]
+  scheduleChanges       ScheduleChange[]  @relation("ScheduleChangeRequester")
+  decidedScheduleChanges ScheduleChange[] @relation("ScheduleChangeDecider")
 }
 
 model Session {
@@ -131,6 +159,10 @@ model HelperProfile {
   hasVehicle           Boolean      @default(false)
   educationCompletedAt DateTime?
   approvedAt           DateTime?
+  contactHours         String?
+  availability         String?
+  travelRange          String?
+  careTypes            CareType[]        @default([])
   createdAt            DateTime     @default(now())
   updatedAt            DateTime     @updatedAt
 
@@ -155,11 +187,14 @@ model HelperServiceRegion {
 }
 
 model RequesterProfile {
-  userId            String    @id
-  linkCodeHash      String?   @unique
+  userId            String        @id
+  linkCodeHash      String?       @unique
   linkCodeExpiresAt DateTime?
-  createdAt         DateTime  @default(now())
-  updatedAt         DateTime  @updatedAt
+  kind              RequesterKind?
+  residenceRegion   String?
+  contactHours      String?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
@@ -184,6 +219,9 @@ model Recipient {
   assignments   CareAssignment[]
   requests      HelpRequest[]
   activityLogs  ActivityLog[]
+  householdLinks HouseholdLink[]
+  householdInvites HouseholdInvite[]
+  schedules     CareSchedule[]
 
   @@index([requesterUserId])
   @@index([region])
@@ -219,6 +257,8 @@ model HelpRequest {
   status            RequestStatus @default(REQUESTED)
   requestedFor      DateTime
   exactTimeRequired Boolean       @default(false)
+  scheduleId        String?
+  location          String?
   proposedFor       DateTime?
   confirmedFor      DateTime?
   notes             String?
@@ -233,15 +273,18 @@ model HelpRequest {
   cancelledBy  User?                 @relation("VisitCanceller", fields: [cancelledByUserId], references: [id], onDelete: Restrict)
   recipient    Recipient             @relation(fields: [recipientId], references: [id], onDelete: Restrict)
   helperProfile HelperProfile?       @relation(fields: [helperId], references: [id], onDelete: SetNull)
+  schedule     CareSchedule?         @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
   messages     RequestMessage[]
   verification ActivityVerification?
   activityLog  ActivityLog?
+  scheduleChanges ScheduleChange[]
 
   @@unique([recordedByUserId, intakeKey])
   @@index([requesterUserId, status])
   @@index([helperId, status])
   @@index([recipientId])
   @@index([requestedFor])
+  @@index([scheduleId])
 }
 
 model RequestMessage {
@@ -266,6 +309,8 @@ model ActivityVerification {
   endedAt           DateTime?
   endLat             Decimal? @db.Decimal(9, 6)
   endLng             Decimal? @db.Decimal(9, 6)
+  startAccuracy       Float?
+  endAccuracy         Float?
   manuallyCompleted Boolean  @default(false)
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
@@ -296,6 +341,7 @@ model ActivityLog {
   gpsEndLng            Decimal?          @db.Decimal(9, 6)
   gpsEndAt             DateTime?
   isManual             Boolean           @default(false)
+  familyShared         Boolean           @default(false)
   reviewNote           String?
   submittedAt          DateTime?
   reviewedAt           DateTime?
@@ -351,6 +397,7 @@ model Withdrawal {
   id               String           @id @default(uuid())
   helperId         String
   amount           Int
+  idempotencyKey   String?
   status           WithdrawalStatus @default(REQUESTED)
   rejectionReason  String?
   requestedAt      DateTime         @default(now())
@@ -362,6 +409,7 @@ model Withdrawal {
 
   helper HelperProfile @relation(fields: [helperId], references: [id], onDelete: Restrict)
 
+  @@unique([helperId, idempotencyKey])
   @@index([helperId, status])
   @@index([requestedAt])
 }
@@ -372,4 +420,86 @@ model SystemSettings {
   totalBudget       Int?
   monthlyBudget     Int?
   updatedAt         DateTime @updatedAt
+}
+
+model HouseholdInvite {
+  id           String   @id @default(uuid())
+  recipientId  String
+  primaryUserId String
+  codeHash     String   @unique
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+
+  recipient Recipient @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  primary   User      @relation(fields: [primaryUserId], references: [id], onDelete: Cascade)
+
+  @@index([recipientId])
+}
+
+model HouseholdLink {
+  id            String              @id @default(uuid())
+  recipientId   String
+  primaryUserId String
+  memberUserId  String
+  status        HouseholdLinkStatus @default(PENDING)
+  createdAt     DateTime            @default(now())
+  decidedAt     DateTime?
+  updatedAt     DateTime            @updatedAt
+
+  recipient Recipient @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  primary   User      @relation("HouseholdPrimary", fields: [primaryUserId], references: [id], onDelete: Cascade)
+  member    User      @relation("HouseholdMember", fields: [memberUserId], references: [id], onDelete: Cascade)
+
+  @@unique([recipientId, memberUserId])
+  @@index([memberUserId, status])
+  @@index([primaryUserId, status])
+}
+
+model CareSchedule {
+  id              String   @id @default(uuid())
+  recipientId     String
+  careType        CareType
+  weekdays        Int[]
+  time            String
+  startDate       DateTime @db.Date
+  endDate         DateTime @db.Date
+  location        String?
+  notes           String?
+  createdByUserId String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  recipient Recipient       @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  requests  HelpRequest[]
+  changes   ScheduleChange[]
+
+  @@index([recipientId])
+}
+
+model ScheduleChange {
+  id                String              @id @default(uuid())
+  scheduleId        String
+  requestId         String?
+  kind              ScheduleChangeKind
+  requestedByUserId String
+  reason            String
+  date              DateTime?           @db.Date
+  time              String?
+  location          String?
+  notes             String?
+  weekdays          Int[]
+  careType          CareType?
+  status            ScheduleChangeStatus @default(PENDING)
+  decidedByUserId   String?
+  decidedAt         DateTime?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  schedule   CareSchedule @relation(fields: [scheduleId], references: [id], onDelete: Cascade)
+  request    HelpRequest? @relation(fields: [requestId], references: [id], onDelete: SetNull)
+  requestedBy User        @relation("ScheduleChangeRequester", fields: [requestedByUserId], references: [id], onDelete: Restrict)
+  decidedBy  User?        @relation("ScheduleChangeDecider", fields: [decidedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([scheduleId, status])
+  @@index([status])
 }

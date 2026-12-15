@@ -478,7 +478,7 @@ describe.skipIf(!url)("assigned care visits (PostgreSQL)", () => {
     });
   });
 
-  it("does not turn stored photo keys into public URLs in review results", async () => {
+  it("serves photos only through the authenticated relative URL in review results", async () => {
     const { path, log } = await confirmedVisit();
     await post(manager, `${path}/complete`);
     const { id } = (await post(manager, log, {
@@ -490,7 +490,12 @@ describe.skipIf(!url)("assigned care visits (PostgreSQL)", () => {
     });
     const review = `/admin/activity-logs/${id}`;
     const queue = await get(admin, `/admin/activity-logs?helperId=${manager.profileId}`);
-    expect.soft(queue.json().items).toContainEqual(expect.objectContaining({ id, photos: [] }));
+    expect.soft(queue.json().items).toContainEqual(expect.objectContaining({
+      id,
+      photos: [{
+        id: photo.id, url: `${path}/photos/${photo.id}`, contentType: "image/jpeg", byteSize: 100,
+      }],
+    }));
     for (const response of [queue, await get(admin, review), await post(admin, `${review}/approve`), await get(family, path)]) {
       expect(response.statusCode).toBe(200);
       expect.soft(response.body).not.toContain(storageKey);

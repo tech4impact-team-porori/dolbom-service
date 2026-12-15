@@ -12,7 +12,7 @@ import type { AuthRepository } from "../auth/auth-repository.js";
 import { issueLinkCode } from "../recipients/linking.js";
 import { activityWorkspace, recordActivity } from "./activity.js";
 import {
-  actions, changeVisit, createVisit, detail, getVisit, listVisits, lockedVisit, page, pagination,
+  actions, changeVisit, createVisit, detail, getVisit, listVisits, lockedVisit, memberLinkPairs, page, pagination,
   recipientFields, recipientScope, visitScope,
 } from "./visits.js";
 
@@ -95,7 +95,7 @@ export function registerVisitRoutes(app: FastifyInstance, db: DaroriPrismaClient
       return activityWorkspace(db, request.auth!.user, idParam.parse(request.params).id);
     });
     for (const [suffix, schema] of [["", SubmitActivityLogSchema], ["/draft", DraftActivityLogSchema]] as const) {
-      visits.post(`/requests/:id/activity-log${suffix}`, managerOnly, async request => {
+      visits.post(`/requests/:id/activity-log${suffix}`, { ...managerOnly, bodyLimit: 1_500_000 }, async request => {
         const { id } = idParam.parse(request.params);
         return recordActivity(db, request.auth!.user, id, schema.parse(request.body), suffix === "/draft");
       });
@@ -106,8 +106,9 @@ export function registerVisitRoutes(app: FastifyInstance, db: DaroriPrismaClient
       const { id } = idParam.parse(request.params);
       const query = collection.parse(request.query);
       await getVisit(db, actor, id);
+      const pairs = actor.role === "REQUESTER" ? await memberLinkPairs(db, actor.id) : [];
       const messages = await db.requestMessage.findMany({
-        where: { requestId: id, request: visitScope(actor) }, select: messageFields,
+        where: { requestId: id, request: visitScope(actor, pairs) }, select: messageFields,
         orderBy: [{ createdAt: "asc" }, { id: "asc" }], ...pagination(query),
       });
       return page(messages, query.limit);

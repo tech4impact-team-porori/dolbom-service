@@ -29,6 +29,12 @@ export async function linkContact(
       await tx.recipient.update({
         where: { id: recipientId }, data: { requesterUserId: null, linkedByUserId: null },
       });
+      // Household edges are bound to the current primary and die with the unlink.
+      await tx.householdLink.updateMany({
+        where: { recipientId, status: { in: ["PENDING", "APPROVED"] } },
+        data: { status: "REVOKED", decidedAt: new Date() },
+      });
+      await tx.householdInvite.deleteMany({ where: { recipientId } });
       return;
     }
     if (recipient.archivedAt) throw new AppError(409, "CONFLICT", "Archived recipient.", "RECIPIENT_ARCHIVED");

@@ -12,3 +12,4 @@ docs/
 .worktrees/
 .DS_Store
 
+.data/

@@ -126,6 +126,17 @@ export const ApiErrorReasonSchema = z.enum([
   "MESSAGE_THREAD_CLOSED",
   "ACTIVITY_LOG_CHANGED",
   "ACTIVITY_LOG_NOT_EDITABLE",
+  "EMAIL_TAKEN",
+  "PASSWORD_TOO_LONG",
+  "INVITE_INVALID",
+  "HOUSEHOLD_LINK_INVALID",
+  "SCHEDULE_SPAN_TOO_LONG",
+  "SCHEDULE_CHANGE_NOT_EDITABLE",
+  "VISIT_ALREADY_STARTED",
+  "VISIT_NOT_STARTED",
+  "VISIT_ALREADY_COMPLETED",
+  "WITHDRAWAL_EXCEEDS_BALANCE",
+  "IDEMPOTENCY_KEY_REQUIRED",
 ]);
 export type ApiErrorReason = z.infer<typeof ApiErrorReasonSchema>;
 
@@ -272,8 +283,11 @@ export const VisitSummarySchema = z.object({
   confirmedFor: z.string().datetime().nullable(),
   recipient: RecipientSummarySchema,
   helper: z.object({ id: z.string().uuid(), name: z.string(), status: HelperStatusSchema }).strict().nullable(),
+  scheduleId: z.string().uuid().optional(),
+  location: z.string().nullable().optional(),
   availableActions: z.array(VisitActionSchema),
   logStatus: ActivityLogStatusSchema.nullable().optional(),
+  activitySeconds: z.number().int().nonnegative().optional(),
 }).strict();
 export type VisitSummary = z.infer<typeof VisitSummarySchema>;
 export const VisitPageSchema = createCursorPageSchema(VisitSummarySchema);
@@ -292,6 +306,8 @@ const logForm = ApprovedActivitySchema.extend({
   participantCount: z.number().int().positive().max(2_147_483_647),
   content: z.string().trim().max(2000),
   notes: z.string().trim().max(2000).nullable().optional(),
+  photo: z.string().max(1_400_000).nullable().optional(),
+  familyShared: z.literal(true).optional(),
   expectedUpdatedAt: z.string().datetime().optional(),
 });
 function orderedTimes(input: z.infer<typeof logForm>) {
@@ -311,6 +327,7 @@ export const HelperActivityLogSchema = ApprovedActivitySchema.extend({
   content: z.string(),
   notes: z.string().nullable(),
   reviewNote: z.string().nullable(),
+  photoIds: z.array(z.string().uuid()),
   updatedAt: z.string().datetime(),
 });
 export type HelperActivityLog = z.infer<typeof HelperActivityLogSchema>;
@@ -666,7 +683,7 @@ export type AdminRequestQuery = z.infer<typeof AdminRequestQuerySchema>;
 export const AdminActivityPhotoSchema = z
   .object({
     id: z.string().uuid(),
-    url: z.string().url(),
+    url: z.string().min(1).max(500),
     contentType: z.string(),
     byteSize: z.number().int().min(0),
   })
@@ -960,3 +977,248 @@ export const AdminRecipientsDashboardResponseSchema = z
   })
   .strict();
 export type AdminRecipientsDashboardResponse = z.infer<typeof AdminRecipientsDashboardResponseSchema>;
+
+// ==========================================
+// Product (DOUM web) Schemas
+// ==========================================
+
+export const SignupKindSchema = z.enum(["SELF", "GUARDIAN", "HELPER"]);
+export type SignupKind = z.infer<typeof SignupKindSchema>;
+
+export const SignupRequestSchema = z.object({
+  kind: SignupKindSchema,
+  name: z.string().trim().min(1).max(100),
+  email: z.string().trim().email().max(320),
+  password: z.string().min(8).max(200),
+  phone: z.string().trim().min(1).max(50),
+  residenceRegion: z.string().trim().min(1).max(100).optional(),
+  serviceRegions: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
+  hasVehicle: z.boolean().optional(),
+}).strict().refine(
+  input => input.kind !== "HELPER" || (input.serviceRegions !== undefined && input.serviceRegions.length > 0),
+  { message: "serviceRegions are required for helpers" },
+);
+export type SignupRequest = z.infer<typeof SignupRequestSchema>;
+export const SignupResponseSchema = z.object({ id: z.string().uuid() }).strict();
+export type SignupResponse = z.infer<typeof SignupResponseSchema>;
+
+export const HelperProfileFieldsSchema = z.object({
+  serviceRegions: z.array(z.string()),
+  availability: z.string().nullable(),
+  travelRange: z.string().nullable(),
+  hasVehicle: z.boolean(),
+  careTypes: z.array(CareTypeSchema),
+}).strict();
+export const ProfileResponseSchema = z.object({
+  role: UserRoleSchema,
+  name: z.string(),
+  email: z.string().email(),
+  phone: z.string(),
+  residenceRegion: z.string().nullable(),
+  contactHours: z.string().nullable(),
+  kind: z.enum(["SELF", "GUARDIAN"]).nullable().optional(),
+  helper: HelperProfileFieldsSchema.nullable(),
+}).strict();
+export type ProfileResponse = z.infer<typeof ProfileResponseSchema>;
+
+export const UpdateProfileRequestSchema = z.object({
+  name: z.string().trim().min(1).max(100).optional(),
+  phone: z.string().trim().min(1).max(50).optional(),
+  residenceRegion: z.string().trim().min(1).max(100).nullable().optional(),
+  contactHours: z.string().trim().min(1).max(200).nullable().optional(),
+  serviceRegions: z.array(z.string().trim().min(1).max(100)).min(1).max(20).optional(),
+  availability: z.string().trim().min(1).max(500).nullable().optional(),
+  travelRange: z.string().trim().min(1).max(200).nullable().optional(),
+  hasVehicle: z.boolean().optional(),
+  careTypes: z.array(BookingCareTypeSchema).max(10).optional(),
+  changeReason: z.string().trim().min(1).max(500).optional(),
+}).strict();
+export type UpdateProfileRequest = z.infer<typeof UpdateProfileRequestSchema>;
+
+// Household
+export const HouseholdLinkStatusSchema = z.enum(["PENDING", "APPROVED", "REJECTED", "REVOKED"]);
+export type HouseholdLinkStatus = z.infer<typeof HouseholdLinkStatusSchema>;
+
+export const HouseholdInviteRequestSchema = z.object({ recipientId: z.string().uuid() }).strict();
+export type HouseholdInviteRequest = z.infer<typeof HouseholdInviteRequestSchema>;
+export const HouseholdInviteResponseSchema = z.object({
+  code: z.string(),
+  expiresAt: z.string().datetime(),
+}).strict();
+export type HouseholdInviteResponse = z.infer<typeof HouseholdInviteResponseSchema>;
+
+export const HouseholdJoinRequestSchema = z.object({ code: z.string().trim().min(1).max(100) }).strict();
+export type HouseholdJoinRequest = z.infer<typeof HouseholdJoinRequestSchema>;
+
+export const HouseholdLinkSchema = z.object({
+  id: z.string().uuid(),
+  recipientId: z.string().uuid(),
+  primaryUserId: z.string().uuid(),
+  memberUserId: z.string().uuid(),
+  memberName: z.string().nullable(),
+  status: HouseholdLinkStatusSchema,
+  role: z.enum(["PRIMARY", "MEMBER"]),
+  createdAt: z.string().datetime(),
+  decidedAt: z.string().datetime().nullable(),
+}).strict();
+export type HouseholdLink = z.infer<typeof HouseholdLinkSchema>;
+export const HouseholdResponseSchema = z.object({ links: z.array(HouseholdLinkSchema) }).strict();
+export type HouseholdResponse = z.infer<typeof HouseholdResponseSchema>;
+
+// Schedules
+export const ScheduleTimeSchema = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+export const CreateScheduleRequestSchema = z.object({
+  recipientId: z.string().uuid(),
+  weekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7),
+  time: ScheduleTimeSchema,
+  startDate: z.iso.date(),
+  endDate: z.iso.date(),
+  careType: BookingCareTypeSchema,
+  location: z.string().trim().min(1).max(200).nullable().optional(),
+  notes: z.string().trim().max(2000).nullable().optional(),
+}).strict();
+export type CreateScheduleRequest = z.infer<typeof CreateScheduleRequestSchema>;
+
+export const ScheduleSchema = z.object({
+  id: z.string().uuid(),
+  recipientId: z.string().uuid(),
+  careType: CareTypeSchema,
+  weekdays: z.array(z.number().int()),
+  time: z.string(),
+  startDate: z.string(),
+  endDate: z.string(),
+  location: z.string().nullable(),
+  notes: z.string().nullable(),
+  createdAt: z.string().datetime(),
+}).strict();
+export type Schedule = z.infer<typeof ScheduleSchema>;
+export const ScheduleListResponseSchema = z.object({ items: z.array(ScheduleSchema) }).strict();
+export type ScheduleListResponse = z.infer<typeof ScheduleListResponseSchema>;
+
+export const ScheduleOccurrenceSchema = z.object({
+  id: z.string().uuid(),
+  status: RequestStatusSchema,
+  requestedFor: z.string().datetime(),
+  confirmedFor: z.string().datetime().nullable(),
+  location: z.string().nullable(),
+  notes: z.string().nullable(),
+  canChange: z.boolean().optional(),
+}).strict();
+export type ScheduleOccurrence = z.infer<typeof ScheduleOccurrenceSchema>;
+export const ScheduleDetailSchema = ScheduleSchema.extend({
+  occurrences: z.array(ScheduleOccurrenceSchema),
+});
+export type ScheduleDetail = z.infer<typeof ScheduleDetailSchema>;
+
+export const ScheduleChangeKindSchema = z.enum(["OCCURRENCE", "SERIES"]);
+export const ScheduleChangeStatusSchema = z.enum(["PENDING", "APPROVED", "REJECTED"]);
+
+export const CreateScheduleChangeRequestSchema = z.object({
+  requestId: z.string().uuid().optional(),
+  reason: z.string().trim().min(1).max(500),
+  date: z.iso.date().optional(),
+  time: ScheduleTimeSchema.optional(),
+  location: z.string().trim().min(1).max(200).nullable().optional(),
+  notes: z.string().trim().max(2000).nullable().optional(),
+  weekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
+  careType: BookingCareTypeSchema.optional(),
+}).strict();
+export type CreateScheduleChangeRequest = z.infer<typeof CreateScheduleChangeRequestSchema>;
+
+export const ScheduleChangeSchema = z.object({
+  id: z.string().uuid(),
+  scheduleId: z.string().uuid(),
+  requestId: z.string().uuid().nullable(),
+  kind: ScheduleChangeKindSchema,
+  status: ScheduleChangeStatusSchema,
+  reason: z.string(),
+  date: z.string().nullable(),
+  time: z.string().nullable(),
+  location: z.string().nullable(),
+  notes: z.string().nullable(),
+  weekdays: z.array(z.number().int()),
+  careType: CareTypeSchema.nullable(),
+  requestedByUserId: z.string().uuid(),
+  requestedByName: z.string().nullable(),
+  canDecide: z.boolean(),
+  createdAt: z.string().datetime(),
+  decidedAt: z.string().datetime().nullable(),
+}).strict();
+export type ScheduleChange = z.infer<typeof ScheduleChangeSchema>;
+export const ScheduleChangeListResponseSchema = z.object({ items: z.array(ScheduleChangeSchema) }).strict();
+export type ScheduleChangeListResponse = z.infer<typeof ScheduleChangeListResponseSchema>;
+
+// GPS verification
+export const GpsCaptureSchema = z.object({
+  lat: z.number().min(-90).max(90),
+  lng: z.number().min(-180).max(180),
+  accuracy: z.number().positive().max(100000),
+}).strict();
+export type GpsCapture = z.infer<typeof GpsCaptureSchema>;
+
+export const VisitVerificationSchema = z.object({
+  startedAt: z.string().datetime().nullable(),
+  startLat: z.number().nullable(),
+  startLng: z.number().nullable(),
+  startAccuracy: z.number().nullable(),
+  endedAt: z.string().datetime().nullable(),
+  endLat: z.number().nullable(),
+  endLng: z.number().nullable(),
+  endAccuracy: z.number().nullable(),
+  manuallyCompleted: z.boolean(),
+}).strict();
+export type VisitVerification = z.infer<typeof VisitVerificationSchema>;
+export const VisitVerificationResponseSchema = z.object({
+  verification: VisitVerificationSchema.nullable(),
+}).strict();
+export type VisitVerificationResponse = z.infer<typeof VisitVerificationResponseSchema>;
+
+// Family report
+export const FamilyReportSchema = z.object({
+  status: z.enum(["PENDING_REVIEW", "APPROVED"]),
+  startTime: z.string().datetime(),
+  endTime: z.string().datetime(),
+  activityType: ActivityTypeSchema,
+  content: z.string(),
+  locationText: z.string().nullable(),
+  photoIds: z.array(z.string().uuid()),
+}).strict();
+export type FamilyReport = z.infer<typeof FamilyReportSchema>;
+export const FamilyReportResponseSchema = z.object({ report: FamilyReportSchema.nullable() }).strict();
+export type FamilyReportResponse = z.infer<typeof FamilyReportResponseSchema>;
+
+// Payments
+export const HelperSettlementItemSchema = z.object({
+  id: z.string().uuid(),
+  year: z.number().int(),
+  month: z.number().int(),
+  amount: z.number().int(),
+  activityCount: z.number().int(),
+  status: SettlementStatusSchema,
+}).strict();
+export const HelperWithdrawalItemSchema = z.object({
+  id: z.string().uuid(),
+  amount: z.number().int(),
+  status: WithdrawalStatusSchema,
+  requestedAt: z.string().datetime(),
+  paidAt: z.string().datetime().nullable(),
+  rejectedAt: z.string().datetime().nullable(),
+}).strict();
+export const HelperPaymentsResponseSchema = z.object({
+  balance: z.number().int(),
+  settlements: z.array(HelperSettlementItemSchema),
+  withdrawals: z.array(HelperWithdrawalItemSchema),
+}).strict();
+export type HelperPaymentsResponse = z.infer<typeof HelperPaymentsResponseSchema>;
+
+export const CreateWithdrawalRequestSchema = z.object({
+  amount: z.number().int().positive().max(2_147_483_647),
+}).strict();
+export type CreateWithdrawalRequest = z.infer<typeof CreateWithdrawalRequestSchema>;
+export const CreateWithdrawalResponseSchema = z.object({
+  id: z.string().uuid(),
+  amount: z.number().int(),
+  status: WithdrawalStatusSchema,
+  requestedAt: z.string().datetime(),
+}).strict();
+export type CreateWithdrawalResponse = z.infer<typeof CreateWithdrawalResponseSchema>;

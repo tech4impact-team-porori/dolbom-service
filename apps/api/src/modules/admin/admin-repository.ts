@@ -1512,6 +1512,7 @@ export class MemoryAdminRepository implements AdminRepository {
 const reviewRelations = {
   helper: { select: { id: true, name: true, user: { select: { name: true } } } },
   recipient: { select: recipientFields },
+  photos: { select: { id: true, contentType: true, byteSize: true } },
 } satisfies Prisma.ActivityLogInclude;
 
 type ReviewRecord = Prisma.ActivityLogGetPayload<{ include: typeof reviewRelations }>;
@@ -2636,8 +2637,13 @@ export class PrismaAdminRepository implements AdminRepository {
             }
           : null,
       isManual: l.isManual,
-      // The manual pilot has no URL signer. Do not expose legacy storage keys.
-      photos: [],
+      // Photos are served behind the authenticated per-visit photo route.
+      photos: l.photos.map(photo => ({
+        id: photo.id,
+        url: `/requests/${l.requestId}/photos/${photo.id}`,
+        contentType: photo.contentType,
+        byteSize: photo.byteSize,
+      })),
       helper: { id: l.helper.id, name: l.helper.name ?? l.helper.user?.name ?? "알 수 없음" },
       recipient: l.recipient,
       requestId: l.requestId,
